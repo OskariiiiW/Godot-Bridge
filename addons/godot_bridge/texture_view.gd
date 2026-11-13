@@ -162,6 +162,7 @@ func _checkerboard(size: Vector2i) -> Image:
 	var image := Image.create(size.x, size.y, false, Image.FORMAT_RGBA8)
 	image.fill(CHECKER[0])
 	for y in range(0, size.y, CHECKER_SIZE):
+		@warning_ignore("integer_division")
 		for x in range((y / CHECKER_SIZE) % 2 * CHECKER_SIZE, size.x, CHECKER_SIZE * 2):
 			image.fill_rect(Rect2i(x, y, CHECKER_SIZE, CHECKER_SIZE), CHECKER[1])
 	return image
@@ -173,6 +174,7 @@ func _draw_grid(image: Image, shown: Rect2i, grid: int, to_view: Callable, width
 	vertical.fill(color)
 	var horizontal := Image.create(size.x, width, false, Image.FORMAT_RGBA8)
 	horizontal.fill(color)
+	@warning_ignore("integer_division")
 	var half := width / 2
 	for x in range(_first_multiple(shown.position.x, grid), shown.end.x + 1, grid):
 		var at: int = clampi(to_view.call(Vector2i(x, shown.position.y)).x - half, 0, size.x - width)
@@ -207,6 +209,7 @@ func _find_sprites(crop: Image, offset: Vector2i, row_height: int) -> Dictionary
 			continue
 		seen[start] = 1
 		stack.append(start)
+		@warning_ignore("integer_division")
 		var low := Vector2i(start % size.x, start / size.x)
 		var high := low
 		var count := 0
@@ -215,6 +218,7 @@ func _find_sprites(crop: Image, offset: Vector2i, row_height: int) -> Dictionary
 			stack.resize(stack.size() - 1)
 			count += 1
 			var x := at % size.x
+			@warning_ignore("integer_division")
 			var y := at / size.x
 			low = Vector2i(mini(low.x, x), mini(low.y, y))
 			high = Vector2i(maxi(high.x, x), maxi(high.y, y))

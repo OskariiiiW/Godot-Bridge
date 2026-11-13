@@ -24,6 +24,11 @@ var _log_lines: PackedStringArray = []
 ## screenshot land in the right place.
 var _shot_scale := 1.0
 var _shot_offset := Vector2.ZERO
+## The last screenshot's region and zoom, when it was a region capture, for
+## telling game_input that its positions were read in that image; else "".
+var _shot_region := ""
+## Positions the current game_input read through a region screenshot.
+var _region_points := 0
 ## Whether mouse input moves the real cursor too (see _input_events).
 var _real_cursor := false
 ## Mouse buttons held by "press" or a drag, and where the mouse last went, so
@@ -72,6 +77,8 @@ func _process(_delta: float) -> void:
 	_processed_frames += 1
 	_collect_log()
 	_redraw_overlays()
+	if not _recording.is_empty():
+		_audio_tick()
 
 func _on_message(message: String, data: Array) -> bool:
 	var id: int = data[0] if not data.is_empty() else 0
@@ -90,6 +97,12 @@ func _on_message(message: String, data: Array) -> bool:
 			_reply(id, _state())
 		"step_wait":
 			_step_wait(id)
+		"audio_start":
+			_reply(id, _audio_start(String(args.get("path", ""))))
+		"audio_stop":
+			_reply(id, _audio_stop())
+		"audio_record":
+			_audio_record(id, args)
 		_:
 			return false
 	return true
@@ -100,6 +113,10 @@ func _reply(id: int, result: Dictionary) -> void:
 # --- run ---------------------------------------------------------------------
 
 func _run(id: int, code: String) -> void:
+	_reply(id, await _run_outcome(code))
+
+## Runs code as game_run does: {"result", "output", "logs"} or {"error", "logs"}.
+func _run_outcome(code: String) -> Dictionary:
 	var capture = log_capture_script.new()
 	OS.add_logger(capture)
 	# Code that does not compile never ran in the game: its errors go back in
@@ -110,15 +127,14 @@ func _run(id: int, code: String) -> void:
 		OS.remove_logger(capture)
 		var compile_lines: PackedStringArray = capture.take()
 		_add_log_lines(PackedStringArray(Array(_log_capture.take()).filter(func(line: String) -> bool: return not line in compile_lines)))
-		_reply(id, {"error": compiled.error, "logs": code_runner_script.code_lines(compile_lines, compiled)})
-		return
+		return {"error": compiled.error, "logs": code_runner_script.code_lines(compile_lines, compiled)}
 	# So the editor's debugger shows a break in this code (now, or later in a
 	# lambda or overlay it left behind) at code:N, not as the bridge's own.
 	EngineDebugger.send_message(PREFIX + ":compiled", [compiled.path, compiled.line_offset])
 	var outcome: Dictionary = await code_runner_script.run(compiled.script, self, {"path": compiled.path, "line_offset": compiled.line_offset})
 	OS.remove_logger(capture)
 	outcome.logs = code_runner_script.code_lines(capture.take(), compiled)
-	_reply(id, code_runner_script.trimmed(outcome))
+	return code_runner_script.trimmed(outcome)
 
 # --- screenshot --------------------------------------------------------------
 
@@ -161,6 +177,7 @@ func _screenshot(id: int, args: Dictionary) -> void:
 	var scale := 1.0
 	var zoom := int(args.get("zoom", 0))
 	if region.size != full and zoom <= 0:
+		@warning_ignore("integer_division")
 		zoom = maxi(1, (max_size if max_size > 0 else 1280) / maxi(size.x, size.y))
 	if zoom > 1:
 		image.resize(size.x * zoom, size.y * zoom, Image.INTERPOLATE_NEAREST)
@@ -170,6 +187,7 @@ func _screenshot(id: int, args: Dictionary) -> void:
 		image.resize(roundi(size.x / scale), roundi(size.y / scale), Image.INTERPOLATE_LANCZOS)
 	_shot_scale = scale
 	_shot_offset = Vector2(region.position)
+	_shot_region = "" if region.size == full else "a region capture of window pixels [%d, %d, %d, %d] at zoom %d" % [region.position.x, region.position.y, region.size.x, region.size.y, maxi(zoom, 1)]
 	# A window with a see-through background (a desktop pet, an overlay) leaves
 	# its empty pixels transparent, which image viewers show as white, the same
 	# as white in the game itself. They are shown over a checkerboard instead.
@@ -204,6 +222,7 @@ func _screenshot(id: int, args: Dictionary) -> void:
 			var world := (get_viewport().get_final_transform() * get_viewport().get_canvas_transform()).affine_inverse() * Rect2(region)
 			reply.world_rect = [world.position.x, world.position.y, world.size.x, world.size.y]
 		reply.zoom = maxi(zoom, 1)
+		reply.input = "game_input now reads x, y as pixels of this image, until the next screenshot; pass space 'window' for window pixels."
 		if not framed.is_empty():
 			reply.framed = framed
 	if not grid_note.is_empty():
@@ -548,14 +567,39 @@ func _call_overlay(overlay_name: String, node: Node, draw: Callable, target: Obj
 ## cursor is warped there instead, and the display sends the motion event
 ## itself, so both agree. It is on for background games, whose cursor is
 ## their own; in a game on screen it would move the user's mouse.
+##
+## "move" with dx, dy moves the mouse by that many window pixels instead: with
+## the mouse captured (first-person look) as motion events with relative and
+## screen_relative only, the way a real mouse moves then, since a captured
+## cursor neither moves nor reports a warp. A captured mouse has no position,
+## so moves to x, y (and the moves before clicks) send no motion then, rather
+## than turning the view by the distance from the last point; drags do.
+##
+## Actions are sent as InputEventActions, which both set the action's state
+## (Input.is_action_pressed()) and reach _input() and _unhandled_input(), so
+## code that checks event.is_action_pressed() sees them as well.
 func _input_events(id: int, events: Array, real_cursor := false) -> void:
 	_real_cursor = real_cursor
 	var played := 0
+	var captured_moves := 0
+	_region_points = 0
 	for event in events:
 		if not event is Dictionary:
 			continue
 		match String(event.get("type", "")):
+			"move" when event.has("dx") or event.has("dy"):
+				var delta := Vector2(float(event.get("dx", 0)), float(event.get("dy", 0)))
+				var steps := maxi(1, int(event.get("steps", 1)))
+				for step in steps:
+					if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+						_mouse_nudge(delta / steps)
+					else:
+						_mouse_motion(_mouse_at + delta / steps)
+					if step < steps - 1:
+						await get_tree().process_frame
 			"move":
+				if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+					captured_moves += 1
 				_mouse_motion(_point(event))
 			"click":
 				var point := _point(event)
@@ -584,16 +628,15 @@ func _input_events(id: int, events: Array, real_cursor := false) -> void:
 					_held_keys.erase(key_name)
 			"press", "release" when event.has("action"):
 				var action := StringName(event.action)
-				if not InputMap.has_action(action):
-					var own := InputMap.get_actions().filter(func(name: StringName) -> bool: return not String(name).begins_with("ui_"))
-					var known := "the project has %s" % ", ".join(own) if not own.is_empty() else "the project defines none of its own, only Godot's ui_ actions"
-					_reply(id, {"error": "No input action %s; %s." % [action, known], "played": played, "held": _held_inputs()})
+				var problem := _unknown_action(action)
+				if not problem.is_empty():
+					_reply(id, {"error": problem, "played": played, "held": _held_inputs()})
 					return
 				if String(event.type) == "press":
-					Input.action_press(action)
+					_action(action, true, float(event.get("strength", 1.0)))
 					_held_actions[action] = true
 				else:
-					Input.action_release(action)
+					_action(action, false)
 					_held_actions.erase(action)
 			"press", "release":
 				var pressed := String(event.type) == "press"
@@ -641,9 +684,13 @@ func _input_events(id: int, events: Array, real_cursor := false) -> void:
 					await get_tree().process_frame
 			"action":
 				var action := StringName(event.get("action", ""))
-				Input.action_press(action)
+				var problem := _unknown_action(action)
+				if not problem.is_empty():
+					_reply(id, {"error": problem, "played": played, "held": _held_inputs()})
+					return
+				_action(action, true, float(event.get("strength", 1.0)))
 				await get_tree().create_timer(float(event.get("hold", 0.1)), true, false, true).timeout
-				Input.action_release(action)
+				_action(action, false)
 			"wait":
 				await get_tree().create_timer(float(event.get("seconds", 0.5)), true, false, true).timeout
 			_:
@@ -651,7 +698,15 @@ func _input_events(id: int, events: Array, real_cursor := false) -> void:
 				return
 		played += 1
 		await get_tree().process_frame
-	_reply(id, {"played": played, "held": _held_inputs()})
+	var reply := {"played": played, "held": _held_inputs()}
+	var notes := PackedStringArray()
+	if _region_points > 0:
+		notes.append("x, y were read as pixels of the last screenshot, %s; pass space 'window' for window pixels." % _shot_region)
+	if captured_moves > 0:
+		notes.append("The mouse is captured, so %s to x, y sent no motion (a captured mouse has no position). Move by dx, dy to turn the view." % ("a move" if captured_moves == 1 else "%d moves" % captured_moves))
+	if not notes.is_empty():
+		reply.note = " ".join(notes)
+	_reply(id, reply)
 
 ## What "press" events left held: keys, actions and mouse buttons, by name.
 func _held_inputs() -> Array:
@@ -671,24 +726,60 @@ func _point(event: Dictionary) -> Vector2:
 			return get_tree().root.get_final_transform() * point
 		"window":
 			return point
+	if not _shot_region.is_empty():
+		_region_points += 1
 	return _shot_offset + point * _shot_scale
 
 ## Moves the mouse to a window point. With the real cursor, warping it makes
 ## the display send the motion event, except for a drag (dragging), whose
-## events must carry the held buttons, so it is sent here as well.
+## events must carry the held buttons, so it is sent here as well. A captured
+## mouse only moves in drags (see _input_events()).
 func _mouse_motion(point: Vector2, dragging := false) -> void:
 	var relative := point - _mouse_at
 	_mouse_at = point
-	if _real_cursor:
+	var captured := Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
+	if captured and not dragging:
+		return
+	if _real_cursor and not captured:
 		Input.warp_mouse(point)
 		if not dragging:
 			return
 	var motion := InputEventMouseMotion.new()
 	motion.position = point
 	motion.global_position = point
+	# Mouse look reads screen_relative (relative is scaled by the window's
+	# stretch); both are window pixels here, as a real mouse sends them.
 	motion.relative = relative
+	motion.screen_relative = relative
 	motion.button_mask = _held_buttons
 	Input.parse_input_event(motion)
+
+## Moves a captured mouse by delta window pixels: a motion event with only
+## relative movement, the cursor staying where it is.
+func _mouse_nudge(delta: Vector2) -> void:
+	var motion := InputEventMouseMotion.new()
+	motion.position = _mouse_at
+	motion.global_position = _mouse_at
+	motion.relative = delta
+	motion.screen_relative = delta
+	motion.button_mask = _held_buttons
+	Input.parse_input_event(motion)
+
+## Presses or releases an input action as an event (see _input_events()).
+func _action(action: StringName, pressed: bool, strength := 1.0) -> void:
+	var event := InputEventAction.new()
+	event.action = action
+	event.pressed = pressed
+	event.strength = clampf(strength, 0.0, 1.0) if pressed else 0.0
+	Input.parse_input_event(event)
+
+## Why action can't be sent, or "".
+func _unknown_action(action: StringName) -> String:
+	if InputMap.has_action(action):
+		return ""
+	var own := InputMap.get_actions().filter(func(action_name: StringName) -> bool: return not String(action_name).begins_with("ui_"))
+	var known := "the project has %s" % ", ".join(own) if not own.is_empty() else "the project defines none of its own, only Godot's ui_ actions"
+	return "No input action %s; %s." % [action, known]
 
 func _mouse_button(point: Vector2, button: MouseButton, pressed: bool, double_click := false) -> void:
 	var click := InputEventMouseButton.new()
@@ -724,6 +815,246 @@ func _text_key(character: String, pressed: bool) -> void:
 	if pressed:
 		key.unicode = character.unicode_at(0)
 	Input.parse_input_event(key)
+
+# --- audio -------------------------------------------------------------------
+
+## Records the game's sound: the master bus's output, as the player hears it,
+## saved to a WAV file, and measured while it plays so it can be judged
+## without listening: how loud it is over time, when each audio player
+## started, stopped or looped, where it was silent, and whether it clipped.
+## Background games are muted (no sound reaches the speakers), but their
+## audio is still mixed, so they record the same.
+##
+## The recording: {"record": AudioEffectRecord, "capture": AudioEffectCapture,
+## "path", "rate", "frames" (counted so far), "window" (frames per analysis
+## window), "window_frames", "window_peak", "peaks" (each window's peak, linear),
+## "sum_squares", "clipped", "players" (node -> {"playing", "position"}),
+## "sounds" (timeline events)}, or empty when not recording.
+var _recording := {}
+## The longest recording, and the analysis window (seconds).
+const AUDIO_SECONDS_MAX := 120.0
+const AUDIO_WINDOW_SECONDS := 0.01
+## Below this a window counts as silent, and silences shorter than
+## AUDIO_SILENCE_MIN_SECONDS are left out.
+const AUDIO_SILENCE_DB := -60.0
+const AUDIO_SILENCE_MIN_SECONDS := 0.1
+## A sample at or above this is counted as clipped.
+const AUDIO_CLIP_LEVEL := 0.999
+## At most this many envelope points, timeline events and silences in a reply.
+const AUDIO_ENVELOPE_POINTS := 200
+const AUDIO_EVENTS_MAX := 300
+const AUDIO_SILENCES_MAX := 50
+
+func _audio_start(path: String) -> Dictionary:
+	if not _recording.is_empty():
+		return {"error": "Already recording since %.2f s ago; stop it first (game_audio action 'stop')." % (float(_recording.frames) / _recording.rate)}
+	if path.is_empty():
+		return {"error": "No path to save the recording to."}
+	var record := AudioEffectRecord.new()
+	var capture := AudioEffectCapture.new()
+	# Room for the frames mixed between two of this node's frames, with margin
+	# for a stall (a scene loading); frames beyond it are dropped and reported.
+	capture.buffer_length = 5.0
+	AudioServer.add_bus_effect(0, record)
+	AudioServer.add_bus_effect(0, capture)
+	record.set_recording_active(true)
+	var rate := AudioServer.get_mix_rate()
+	_recording = {
+		"record": record, "capture": capture, "path": path, "rate": rate,
+		"frames": 0, "window": maxi(1, roundi(rate * AUDIO_WINDOW_SECONDS)),
+		"window_frames": 0, "window_peak": 0.0, "peaks": PackedFloat32Array(),
+		"sum_squares": 0.0, "clipped": 0, "players": {}, "sounds": [],
+		"dropped_before": capture.get_discarded_frames(),
+	}
+	for type in ["AudioStreamPlayer", "AudioStreamPlayer2D", "AudioStreamPlayer3D"]:
+		for player in get_tree().root.find_children("*", type, true, false):
+			_audio_track(player)
+	get_tree().node_added.connect(_audio_track)
+	var reply := {"recording": true, "path": path}
+	if AudioServer.is_bus_mute(0) or AudioServer.get_bus_volume_db(0) <= -60.0:
+		reply.note = "The master bus is muted or turned down, so the recording will be silent."
+	return reply
+
+## Starts following an audio player (one there at the start, or added since).
+func _audio_track(node: Node) -> void:
+	if _recording.is_empty() or not (node is AudioStreamPlayer or node is AudioStreamPlayer2D or node is AudioStreamPlayer3D):
+		return
+	if not _recording.players.has(node):
+		_recording.players[node] = {"playing": false, "position": 0.0, "path": str(node.get_path())}
+
+## Each frame: measures the frames mixed since the last one, and notes which
+## players started, stopped or looped. The audio arrives in chunks (tens of
+## milliseconds), so a start or loop is timed back from the player's playback
+## position, which puts it at the sample it began on; a stop is known only to
+## within a chunk.
+func _audio_tick() -> void:
+	var capture: AudioEffectCapture = _recording.capture
+	var available := capture.get_frames_available()
+	if available > 0:
+		var window: int = _recording.window
+		var window_frames: int = _recording.window_frames
+		var window_peak: float = _recording.window_peak
+		var sum_squares: float = _recording.sum_squares
+		var clipped: int = _recording.clipped
+		var peaks: PackedFloat32Array = _recording.peaks
+		for frame: Vector2 in capture.get_buffer(available):
+			var level := maxf(absf(frame.x), absf(frame.y))
+			window_peak = maxf(window_peak, level)
+			sum_squares += (frame.x * frame.x + frame.y * frame.y) * 0.5
+			if level >= AUDIO_CLIP_LEVEL:
+				clipped += 1
+			window_frames += 1
+			if window_frames == window:
+				peaks.append(window_peak)
+				window_frames = 0
+				window_peak = 0.0
+		_recording.window_frames = window_frames
+		_recording.window_peak = window_peak
+		_recording.sum_squares = sum_squares
+		_recording.clipped = clipped
+		_recording.peaks = peaks
+		_recording.frames += available
+	var now: float = float(_recording.frames) / _recording.rate
+	var sounds: Array = _recording.sounds
+	# Untyped: a player freed since (a one-shot sound) can't be assigned to a
+	# typed variable.
+	for player in _recording.players.keys():
+		var state: Dictionary = _recording.players[player]
+		if not is_instance_valid(player) or not player.is_inside_tree():
+			if state.playing:
+				_audio_event(sounds, now, "stopped (freed)", state.path, null)
+			_recording.players.erase(player)
+			continue
+		var playing: bool = player.playing
+		var position: float = player.get_playback_position() if playing else 0.0
+		if playing and not state.playing:
+			_audio_event(sounds, maxf(0.0, now - position), "started", state.path, player)
+		elif state.playing and not playing:
+			_audio_event(sounds, now, "stopped", state.path, null)
+		elif playing and position < state.position - 0.05:
+			_audio_event(sounds, maxf(0.0, now - position), "looped" if _audio_loops(player.stream) else "restarted", state.path, player)
+		state.playing = playing
+		state.position = position
+
+func _audio_event(sounds: Array, time: float, what: String, path: String, player: Node) -> void:
+	if sounds.size() >= AUDIO_EVENTS_MAX:
+		return
+	var event := {"t": snappedf(time, 0.01), "event": what, "player": path}
+	if player != null:
+		var stream: AudioStream = player.stream
+		event.stream = stream.resource_path if stream != null and not stream.resource_path.is_empty() else (stream.get_class() if stream != null else "none")
+		event.volume_db = snappedf(player.volume_db, 0.1)
+		if String(player.bus) != "Master":
+			event.bus = String(player.bus)
+	sounds.append(event)
+
+func _audio_loops(stream: AudioStream) -> bool:
+	if stream is AudioStreamWAV:
+		return stream.loop_mode != AudioStreamWAV.LOOP_DISABLED
+	return stream != null and bool(stream.get("loop"))
+
+func _audio_stop() -> Dictionary:
+	if _recording.is_empty():
+		return {"error": "Not recording; start with game_audio action 'start', or pass seconds."}
+	_audio_tick()
+	var recording := _recording
+	_recording = {}
+	if get_tree().node_added.is_connected(_audio_track):
+		get_tree().node_added.disconnect(_audio_track)
+	var record: AudioEffectRecord = recording.record
+	record.set_recording_active(false)
+	var wav := record.get_recording()
+	var dropped: int = recording.capture.get_discarded_frames() - int(recording.dropped_before)
+	for effect in [recording.record, recording.capture]:
+		for i in range(AudioServer.get_bus_effect_count(0) - 1, -1, -1):
+			if AudioServer.get_bus_effect(0, i) == effect:
+				AudioServer.remove_bus_effect(0, i)
+	var reply := {}
+	if wav == null:
+		reply.wav_error = "Nothing was recorded."
+	else:
+		var error := wav.save_to_wav(recording.path)
+		if error != OK:
+			reply.wav_error = "Could not save the recording: %s" % error_string(error)
+		else:
+			reply.wav = recording.path
+	var rate: float = recording.rate
+	var frames: int = recording.frames
+	var peaks: PackedFloat32Array = recording.peaks
+	var peak := 0.0
+	for level in peaks:
+		peak = maxf(peak, level)
+	reply.seconds = snappedf(frames / rate, 0.01)
+	reply.peak_db = _audio_db(peak)
+	reply.rms_db = _audio_db(sqrt(recording.sum_squares / frames)) if frames > 0 else -80.0
+	if recording.clipped > 0:
+		reply.clipped_samples = recording.clipped
+	# The envelope: each point the loudest of its stretch, in whole dB.
+	var group := maxi(1, ceili(float(peaks.size()) / AUDIO_ENVELOPE_POINTS))
+	var envelope := []
+	for start in range(0, peaks.size(), group):
+		var loudest := 0.0
+		for i in range(start, mini(start + group, peaks.size())):
+			loudest = maxf(loudest, peaks[i])
+		envelope.append(int(round(_audio_db(loudest))))
+	reply.envelope = {"step_seconds": snappedf(group * AUDIO_WINDOW_SECONDS, 0.001), "peak_db": envelope}
+	# Silences: runs of quiet windows long enough to hear as a gap.
+	var silences := []
+	var quiet := pow(10.0, AUDIO_SILENCE_DB / 20.0)
+	var run_start := -1
+	for i in peaks.size() + 1:
+		var silent := i < peaks.size() and peaks[i] < quiet
+		if silent and run_start < 0:
+			run_start = i
+		elif not silent and run_start >= 0:
+			if (i - run_start) * AUDIO_WINDOW_SECONDS >= AUDIO_SILENCE_MIN_SECONDS and silences.size() < AUDIO_SILENCES_MAX:
+				silences.append([snappedf(run_start * AUDIO_WINDOW_SECONDS, 0.01), snappedf(i * AUDIO_WINDOW_SECONDS, 0.01)])
+			run_start = -1
+	reply.silences = silences
+	# Starts and loops are timed back (see _audio_tick()), so they can come
+	# before an event noted earlier.
+	var sounds: Array = recording.sounds
+	sounds.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return a.t < b.t)
+	reply.sounds = sounds
+	var notes := PackedStringArray()
+	if recording.sounds.size() >= AUDIO_EVENTS_MAX:
+		notes.append("Only the first %d player events are listed." % AUDIO_EVENTS_MAX)
+	if dropped > 0:
+		notes.append("%d frames (%.2f s) were mixed while the game wasn't processing (suspended or stalled) and are missing from the measurements, though not from the WAV." % [dropped, dropped / rate])
+	if peak <= 0.0:
+		notes.append("The recording is silent: nothing reached the master bus.")
+	if not notes.is_empty():
+		reply.note = " ".join(notes)
+	return reply
+
+func _audio_db(level: float) -> float:
+	return snappedf(maxf(-80.0, linear_to_db(level)) if level > 0.0 else -80.0, 0.1)
+
+## Records for args.seconds, running args.code (as game_run does) once the
+## recording has started, so the sound it sets off is in it.
+func _audio_record(id: int, args: Dictionary) -> void:
+	var started := _audio_start(String(args.get("path", "")))
+	if started.has("error"):
+		_reply(id, started)
+		return
+	var seconds := clampf(float(args.get("seconds", 3.0)), 0.1, AUDIO_SECONDS_MAX)
+	var code := String(args.get("code", ""))
+	var ran := {}
+	if not code.strip_edges().is_empty():
+		ran = await _run_outcome(code)
+	# Audio time, as mixed, rather than frames: the game may run slow.
+	var deadline := Time.get_ticks_msec() + int(seconds * 1000.0) + 2000
+	while not _recording.is_empty() and float(_recording.frames) / _recording.rate < seconds and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+	if _recording.is_empty():
+		_reply(id, {"error": "The recording was stopped by another call meanwhile."})
+		return
+	var reply := _audio_stop()
+	if not ran.is_empty():
+		reply.code = ran
+	if started.has("note"):
+		reply.note = started.note + (" " + reply.note if reply.has("note") else "")
+	_reply(id, reply)
 
 # --- log ---------------------------------------------------------------------
 

@@ -98,6 +98,34 @@ var _scene_times := {}
 ## of them changes on disk, though its own file did not.
 var _dependency_times := {}
 var _next_scene_check := 0
+## The periodic check found open scenes changed on disk and is scanning
+## before it reloads them (see _scan_then_reload_scenes).
+var _scene_reload_pending := false
+## Open scenes not reloaded because a script they use doesn't compile:
+## path -> {"scene": its file time, "scripts": {script path -> file time}}.
+## Tried again once one of those files changes, the class list changes (a
+## missing class_name added), or on a sync.
+var _blocked_scenes := {}
+## Script path -> the modified time of its file when the editor's loaded copy
+## last matched it (see _reload_changed_scripts()).
+var _script_times := {}
+## Folder path -> its modified time when it last held no file the editor
+## hadn't listed (see _add_missed_files()).
+var _folder_times := {}
+## Script or shader path -> the modified time of its .uid file when the editor
+## last had that id for it (see _register_changed_uids()).
+var _uid_times := {}
+## Files and folders the editor still didn't list after being added (see
+## _add_missed_files()): path -> modified time, left alone until it changes.
+var _unlistable := {}
+## A sync is running: the next waits for it, and the periodic scene check
+## skips, so the same scripts and scenes aren't reloaded twice at once.
+var _sync_busy := false
+## How long a sync waits for another to finish, in case one never does.
+const SYNC_WAIT_MS := 60000
+## Autoload name -> its setting and its script's modified time when it was
+## last checked (see _register_autoloads()), so each is checked once a change.
+var _autoloads_checked := {}
 ## The gamescope process a background game runs in (see _play_background), or -1.
 var _background_pid := -1
 var _background_scene := ""
@@ -125,6 +153,9 @@ func _ready() -> void:
 	_editor_log = log_capture_script.new()
 	OS.add_logger(_editor_log)
 	note_open_scenes()
+	# A blocked scene may have been waiting on a class that didn't exist yet:
+	# once the class list changes, try them again.
+	EditorInterface.get_resource_filesystem().script_classes_updated.connect(func() -> void: _blocked_scenes.clear())
 	var error := _tcp.listen(0, "127.0.0.1")
 	if error != OK:
 		push_error("Godot Bridge could not listen: %s" % error_string(error))
@@ -163,7 +194,8 @@ func _process(_delta: float) -> void:
 	_read_background_output()
 	if Time.get_ticks_msec() >= _next_scene_check:
 		_next_scene_check = Time.get_ticks_msec() + SCENE_CHECK_INTERVAL_MS
-		_reload_changed_scenes()
+		if not _scene_reload_pending and not _sync_busy and not _changed_open_scenes().is_empty():
+			_scan_then_reload_scenes()
 		# A background game that quit or crashed by itself.
 		if _background_pid >= 0 and not OS.is_process_running(_background_pid):
 			_stop_background()
@@ -264,6 +296,8 @@ func _call(tool: String, args: Dictionary) -> Dictionary:
 			return await _game_wait(float(args.get("seconds", 30.0)))
 		"game_suspend":
 			return await _game_suspend(bool(args.get("suspended", true)), int(args.get("step_frames", 0)))
+		"game_audio":
+			return await _game_audio(args)
 		"game_log":
 			return await _game_request("log", {"lines": int(args.get("lines", 50)), "clear": bool(args.get("clear", false))})
 		"diagnostics":
@@ -299,12 +333,21 @@ const SHAPE_KEYS_SHOWN := 15
 const SHAPE_DEPTH := 2
 
 ## Keeps a run's reply (editor_run, editor_result, game_run, game_play's
-## setup) within REPLY_CHARS_MAX; see there.
+## setup) within REPLY_CHARS_MAX; see there. Logs too long keep their errors
+## and lose other lines first: a reimport can log thousands of harmless
+## warnings around the one error that matters.
 func _limit_reply(outcome: Dictionary) -> Dictionary:
 	var notes := PackedStringArray()
 	for key in ["output", "logs", "output_so_far", "logs_so_far"]:
 		var value: Variant = outcome.get(key)
-		if (value is Array or value is PackedStringArray) and value.size() > REPLY_LINES_MAX:
+		if not (value is Array or value is PackedStringArray) or value.size() <= REPLY_LINES_MAX:
+			continue
+		if key.begins_with("logs"):
+			var kept := _keep_errors(Array(value), REPLY_LINES_MAX)
+			notes.append("%s had %d lines; %d are shown: %s." % [key, value.size(), kept.lines.size(),
+				"the last %d errors" % kept.errors if kept.errors == REPLY_LINES_MAX else "all %d errors and the last %d other lines" % [kept.errors, kept.lines.size() - kept.errors]])
+			outcome[key] = kept.lines
+		else:
 			notes.append("%s had %d lines; the last %d are shown." % [key, value.size(), REPLY_LINES_MAX])
 			outcome[key] = Array(value).slice(value.size() - REPLY_LINES_MAX)
 	for key in ["result", "output", "logs", "output_so_far", "logs_so_far"]:
@@ -317,11 +360,65 @@ func _limit_reply(outcome: Dictionary) -> Dictionary:
 		var file := FileAccess.open(path, FileAccess.WRITE)
 		file.store_string(JSON.stringify(outcome[key], "\t"))
 		file.close()
-		notes.append("%s was %d characters, too long for a reply: it is saved whole to %s, and %s shows its shape (sizes in characters). Return a smaller part, or read the file." % [key, text.length(), path, key])
-		outcome[key] = _shape(outcome[key], 0)
+		if key.begins_with("logs"):
+			var digest := _log_digest(Array(outcome[key]))
+			notes.append("%s was %d characters, too long for a reply: it is saved whole to %s. %s lists %s; the counts are of all %d lines." % [key, text.length(), path, key,
+				"its errors" if digest.errors.size() == digest.counts.errors else "%d of its %d errors" % [digest.errors.size(), digest.counts.errors], Array(outcome[key]).size()])
+			outcome[key] = digest
+		else:
+			notes.append("%s was %d characters, too long for a reply: it is saved whole to %s, and %s shows its shape (sizes in characters). Return a smaller part, or read the file." % [key, text.length(), path, key])
+			outcome[key] = _shape(outcome[key], 0)
 	if not notes.is_empty():
 		outcome.too_large = notes
 	return outcome
+
+## Lines of a log that report an error (as log_capture.gd writes them).
+func _is_error_line(line: String) -> bool:
+	return line.begins_with("ERROR:") or line.begins_with("SCRIPT ERROR:") or line.begins_with("SHADER ERROR:")
+
+## At most count of lines, in their order: every error (the last ones, if
+## there are more), then the most recent other lines. {"lines", "errors"}.
+func _keep_errors(lines: Array, count: int) -> Dictionary:
+	var keep := {}
+	for i in range(lines.size() - 1, -1, -1):
+		if keep.size() < count and _is_error_line(String(lines[i])):
+			keep[i] = true
+	var errors := keep.size()
+	for i in range(lines.size() - 1, -1, -1):
+		if keep.size() >= count:
+			break
+		keep[i] = true
+	var kept := []
+	for i in lines.size():
+		if keep.has(i):
+			kept.append(lines[i])
+	return {"lines": kept, "errors": errors}
+
+## How much of one log line a digest (see _log_digest()) shows.
+const LOG_LINE_CHARS_MAX := 500
+
+## A log too long for a reply: its error lines, as many as fit in half of
+## REPLY_CHARS_MAX (each cut at LOG_LINE_CHARS_MAX), and how many lines of
+## each kind it has. {"errors", "counts": {"errors", "warnings", "other"}}.
+func _log_digest(lines: Array) -> Dictionary:
+	var counts := {"errors": 0, "warnings": 0, "other": 0}
+	var errors := []
+	@warning_ignore("integer_division")
+	var room := REPLY_CHARS_MAX / 2
+	for entry in lines:
+		var line := String(entry)
+		if _is_error_line(line):
+			counts.errors += 1
+			if line.length() > LOG_LINE_CHARS_MAX:
+				line = line.left(LOG_LINE_CHARS_MAX) + "..."
+			if room >= line.length():
+				errors.append(line)
+				room -= line.length()
+		elif line.begins_with("WARNING:"):
+			counts.warnings += 1
+		else:
+			counts.other += 1
+	return {"errors": errors, "counts": counts}
 
 func _result_path(label: String) -> String:
 	var folder := ProjectSettings.globalize_path(CONNECTION_DIR.path_join("results"))
@@ -416,6 +513,11 @@ func export_state() -> Dictionary:
 		"editor_run_sources": _editor_run_sources,
 		"scene_times": _scene_times,
 		"dependency_times": _dependency_times,
+		"script_times": _script_times,
+		"folder_times": _folder_times,
+		"uid_times": _uid_times,
+		"unlistable": _unlistable,
+		"autoloads_checked": _autoloads_checked,
 		"background_pid": _background_pid,
 		"background_scene": _background_scene,
 		"background_pipes": _background_pipes,
@@ -453,6 +555,11 @@ func import_state(state: Dictionary) -> void:
 	_editor_run_sources = state.get("editor_run_sources", [])
 	_scene_times = state.scene_times
 	_dependency_times = state.get("dependency_times", {})
+	_script_times = state.get("script_times", {})
+	_folder_times = state.get("folder_times", {})
+	_uid_times = state.get("uid_times", {})
+	_unlistable = state.get("unlistable", {})
+	_autoloads_checked = state.get("autoloads_checked", {})
 	_background_pid = state.background_pid
 	_background_scene = state.background_scene
 	_background_pipes.assign(state.background_pipes)
@@ -608,10 +715,15 @@ func _running_editor_runs() -> Array:
 			running.append({"run_id": id, "seconds": snappedf((Time.get_ticks_msec() - _editor_runs[id].started) / 1000.0, 0.1)})
 	return running
 
-## Picks up files changed outside the editor: open scenes changed on disk are
-## reloaded (see _reload_changed_scenes), scripts open in the script editor are
-## compared with the disk as when the editor window regains focus, and a
-## sources scan reloads other changed resources and the class list.
+## Picks up files changed outside the editor: scripts open in the script editor
+## are compared with the disk as when the editor window regains focus, a
+## sources scan reloads other changed resources and the class list, and then
+## the other scripts the editor has loaded and the open scenes that changed on
+## disk are reloaded (see _reload_changed_files). The scan comes first: a
+## scene reloaded before it may use a script that names a class_name the
+## editor doesn't know yet, which fails to compile, and reloading a scene with
+## a script that fails to compile crashed the 4.7 editor (a segfault a second
+## later).
 ##
 ## The scan is scan_sources(), the editor's own focus-in check, which compares
 ## file times with the editor's in-memory file list. A full scan() instead trusts
@@ -620,10 +732,307 @@ func _running_editor_runs() -> Array:
 ## lists as unchanged are then neither reloaded nor have their class_name
 ## registered, so scripts extending them fail to compile until a later scan.
 func _sync() -> Dictionary:
-	var scenes := _reload_changed_scenes()
+	var waited := Time.get_ticks_msec()
+	while (_sync_busy or _scene_reload_pending) and Time.get_ticks_msec() - waited < SYNC_WAIT_MS:
+		await get_tree().process_frame
+	_sync_busy = true
 	var script_editor := EditorInterface.get_script_editor()
 	if script_editor != null:
 		script_editor.notification(NOTIFICATION_APPLICATION_FOCUS_IN)
+	await _scan_sources()
+	var added := await _add_missed_files()
+	var uids := _register_changed_uids()
+	var autoloads := _register_autoloads()
+	_blocked_scenes.clear()  # Asked to sync: try blocked scenes again too.
+	var outcome := await _reload_changed_files()
+	_sync_busy = false
+	var notes := []
+	for part: Dictionary in [uids, autoloads, outcome]:
+		if part.has("note"):
+			notes.append(part.note)
+	outcome.merge(autoloads, true)
+	outcome.erase("note")
+	if not added.is_empty():
+		outcome.added_files = added
+	if not uids.updated.is_empty():
+		outcome.updated_uids = uids.updated
+	if not uids.conflicts.is_empty():
+		outcome.uid_conflicts = uids.conflicts
+	if not notes.is_empty():
+		outcome.note = " ".join(notes)
+	outcome.synced = true
+	return outcome
+
+## Autoloads added since the editor started, by ProjectSettings.set_setting()
+## (the Autoload tab does this itself), have their names registered for
+## scripts, which otherwise fail with "Identifier not found: <name>" until the
+## editor restarts. The editor registers a name only once its script
+## compiles (EditorAutoloadSettings.update_autoload()), and autoloads that use
+## each other can't compile before all their names are registered. A restart
+## registers every name first; this does the same by compiling each such
+## script as a stub (in memory, "extends <its base>") while their names are
+## registered, then putting its real code back. Loaded scripts that use the
+## names, which failed to compile meanwhile, are recompiled. Returns
+## {"registered_autoloads", "autoload_errors" (script -> why it still fails),
+## "note"}, or {} when every name was registered already.
+func _register_autoloads() -> Dictionary:
+	var unregistered := {}
+	for property in ProjectSettings.get_property_list():
+		var key: String = property.name
+		if not key.begins_with("autoload/"):
+			continue
+		var value := String(ProjectSettings.get_setting(key))
+		var name := key.get_slice("/", 1)
+		# Only singletons ("*path") are names in scripts.
+		if not value.begins_with("*"):
+			continue
+		var path := value.substr(1)
+		if path.begins_with("uid://"):
+			var id := ResourceUID.text_to_id(path)
+			path = ResourceUID.get_id_path(id) if ResourceUID.has_id(id) else ""
+		# Checking compiles a script naming it, which logs an error when it's
+		# missing: once per change of the setting or the script.
+		var checked := "%s@%d" % [value, FileAccess.get_modified_time(path) if not path.is_empty() else 0]
+		if _autoloads_checked.get(name) == checked:
+			continue
+		_autoloads_checked[name] = checked
+		if not _autoload_registered(name):
+			unregistered[name] = path
+	if unregistered.is_empty():
+		return {}
+	var panels := get_tree().root.find_children("*", "EditorAutoloadSettings", true, false)
+	if panels.is_empty():
+		return {"note": "Autoloads %s aren't registered for scripts, and the editor's Autoload settings weren't found to register them; restart the editor." % ", ".join(unregistered.keys())}
+	var stubbed := {}
+	for name: String in unregistered:
+		var path: String = unregistered[name]
+		if path.get_extension() != "gd" or not FileAccess.file_exists(path):
+			continue
+		var script := ResourceLoader.load(path) as GDScript
+		if script == null:
+			continue
+		var base := RegEx.create_from_string("(?m)^extends\\s+(\\S+)").search(script.source_code)
+		stubbed[path] = script
+		script.source_code = ("@tool\n" if script.is_tool() else "") + "extends %s\n" % (base.get_string(1) if base != null else "Node")
+		script.reload(true)
+	panels[0].update_autoload()
+	var errors := {}
+	for path: String in stubbed:
+		var script: GDScript = stubbed[path]
+		script.source_code = FileAccess.get_file_as_string(path)
+		if script.reload(true) != OK:
+			errors[path] = "It doesn't compile; editor_log has the errors."
+	panels[0].update_autoload()
+	var registered := unregistered.keys().filter(func(name: String) -> bool: return _autoload_registered(name))
+	# Loaded scripts using the new names failed to compile before them.
+	if not registered.is_empty():
+		var names := RegEx.create_from_string("\\b(%s)\\b" % "|".join(registered))
+		var loaded := []
+		_loaded_scripts(EditorInterface.get_resource_filesystem().get_filesystem(), loaded)
+		for path: String in loaded:
+			var script := ResourceLoader.load(path) as GDScript
+			if script != null and not stubbed.has(path) and names.search(script.source_code) != null:
+				script.reload(true)
+	var reply := {}
+	if not registered.is_empty():
+		reply.registered_autoloads = registered
+	if not errors.is_empty():
+		reply.autoload_errors = errors
+	var missing := unregistered.keys().filter(func(name: String) -> bool: return not name in registered)
+	if not missing.is_empty():
+		reply.note = "Autoloads %s still aren't registered for scripts; see autoload_errors and editor_log, or restart the editor." % ", ".join(missing)
+	return reply
+
+## Whether scripts can use the autoload name: a script returning it compiles.
+func _autoload_registered(name: String) -> bool:
+	var probe := GDScript.new()
+	probe.source_code = "extends RefCounted\nfunc f() -> Variant:\n\treturn %s\n" % name
+	return probe.reload() == OK
+
+## Files the editor's scan missed, added: their paths. The scan notices a new
+## file by its folder's modified time, which counts whole seconds: a file
+## added within the second the scan last read the folder leaves that time as
+## it was, and the editor never lists the file, not even after a restart,
+## which trusts the same times. Its class_name and uid are then never
+## registered, so the game warns "invalid UID ... using text path instead"
+## wherever it's used. The folders that changed since they last matched are
+## compared with the editor's lists. A missed file in a folder the editor
+## lists is added with update_file(); a missed folder, which update_file()
+## doesn't add, by touching the folder holding it (adding and removing a
+## hidden file), so that the next scan reads that folder again.
+func _add_missed_files() -> Array:
+	var filesystem := EditorInterface.get_resource_filesystem()
+	var missed := []
+	# Folder the editor lists -> the folders in it that it doesn't.
+	var touch := {}
+	_compare_folder(filesystem.get_filesystem(), _listed_extensions(), missed, touch)
+	for path: String in missed:
+		filesystem.update_file(path)
+	if not touch.is_empty():
+		# A touch within the second the scan read the folder would leave its
+		# time as the scan saw it.
+		var latest := 0
+		for folder: String in touch:
+			latest = maxi(latest, FileAccess.get_modified_time(folder))
+		# Bounded: a folder dated in the future (files from another machine)
+		# would otherwise be waited on for good.
+		var deadline := Time.get_ticks_msec() + 2000
+		while int(Time.get_unix_time_from_system()) <= latest and Time.get_ticks_msec() < deadline:
+			await get_tree().process_frame
+		for folder: String in touch:
+			var marker := folder.path_join(".godot_bridge_touch")
+			var file := FileAccess.open(marker, FileAccess.WRITE)
+			if file != null:
+				file.close()
+				DirAccess.remove_absolute(ProjectSettings.globalize_path(marker))
+		await _scan_sources()
+		var extensions := _listed_extensions()
+		for folder: String in touch:
+			for new_folder: String in touch[folder]:
+				_files_on_disk(new_folder, extensions, missed, true)
+	# update_file() adds its files over the next frames.
+	var started := Time.get_ticks_msec()
+	while Time.get_ticks_msec() - started < MISSED_FILES_WAIT_MS and missed.any(func(path: String) -> bool: return filesystem.get_file_type(path).is_empty()):
+		await get_tree().process_frame
+	# Whatever the editor still doesn't list (a type it doesn't show, such as
+	# one whose importer is off) is left alone until it changes, so later
+	# syncs don't wait on it again.
+	var added := []
+	for path: String in missed:
+		if filesystem.get_file_type(path).is_empty():
+			_unlistable[path] = FileAccess.get_modified_time(path)
+		else:
+			added.append(path)
+	for folder: String in touch:
+		for new_folder: String in touch[folder]:
+			if filesystem.get_filesystem_path(new_folder) == null:
+				_unlistable[new_folder] = FileAccess.get_modified_time(new_folder)
+	return added
+
+## How long _add_missed_files() waits for the editor to list the files it added.
+const MISSED_FILES_WAIT_MS := 2000
+
+## Whether path was added before and the editor still didn't list it, and it
+## hasn't changed since.
+func _known_unlistable(path: String) -> bool:
+	return _unlistable.has(path) and int(_unlistable[path]) == FileAccess.get_modified_time(path)
+
+## Adds to missed the files in folder (and below) that are on disk but not in
+## the editor's list, and to touch the folders holding folders it doesn't
+## list (path -> those folders). Folders unchanged since they last matched
+## are skipped.
+func _compare_folder(folder: EditorFileSystemDirectory, extensions: Dictionary, missed: Array, touch: Dictionary) -> void:
+	var path := folder.get_path()
+	var time := FileAccess.get_modified_time(path)
+	if int(_folder_times.get(path, -1)) != time:
+		var listed := {}
+		for i in folder.get_file_count():
+			listed[folder.get_file(i)] = true
+		var subfolders := {}
+		for i in folder.get_subdir_count():
+			subfolders[folder.get_subdir(i).get_name()] = true
+		var count := missed.size()
+		for file in DirAccess.get_files_at(path):
+			if not file.begins_with(".") and not listed.has(file) and extensions.has(file.get_extension().to_lower()) \
+					and not _known_unlistable(path.path_join(file)):
+				missed.append(path.path_join(file))
+		var new_folders := []
+		for sub in DirAccess.get_directories_at(path):
+			if not subfolders.has(sub) and _listed_folder(path.path_join(sub)) and not _known_unlistable(path.path_join(sub)):
+				new_folders.append(path.path_join(sub))
+		var new_folder := not new_folders.is_empty()
+		if new_folder:
+			touch[path] = new_folders
+		# Only once its second is over: a file added later in that second
+		# would leave the time as it is.
+		if missed.size() == count and not new_folder and int(Time.get_unix_time_from_system()) > time + 1:
+			_folder_times[path] = time
+	for i in folder.get_subdir_count():
+		_compare_folder(folder.get_subdir(i), extensions, missed, touch)
+
+## Whether the editor lists the folder at path: not hidden, no .gdignore.
+func _listed_folder(path: String) -> bool:
+	return not path.get_file().begins_with(".") and not FileAccess.file_exists(path.path_join(".gdignore"))
+
+## Adds to into the files in the folder at path and below that the editor
+## would list (with listed_only, those it lists by now).
+func _files_on_disk(path: String, extensions: Dictionary, into: Array, listed_only := false) -> void:
+	if not _listed_folder(path):
+		return
+	var filesystem := EditorInterface.get_resource_filesystem()
+	for file in DirAccess.get_files_at(path):
+		var file_path := path.path_join(file)
+		if not file.begins_with(".") and extensions.has(file.get_extension().to_lower()) and not file_path in into \
+				and (not listed_only or not filesystem.get_file_type(file_path).is_empty()):
+			into.append(file_path)
+	for sub in DirAccess.get_directories_at(path):
+		_files_on_disk(path.path_join(sub), extensions, into, listed_only)
+
+## The file extensions the editor lists in its file system: resources,
+## scripts, shaders, imported assets, and the text and other files of its
+## FileSystem dock settings.
+func _listed_extensions() -> Dictionary:
+	var extensions := {}
+	for type in ["Resource", "Script", "Shader", "ShaderInclude"]:
+		for extension in ResourceLoader.get_recognized_extensions_for_type(type):
+			extensions[extension.to_lower()] = true
+	var settings := EditorInterface.get_editor_settings()
+	for setting in ["docks/filesystem/textfile_extensions", "docks/filesystem/other_file_extensions"]:
+		if settings.has_setting(setting):
+			for extension in String(settings.get_setting(setting)).split(",", false):
+				extensions[extension.strip_edges().to_lower()] = true
+	extensions.erase("import")
+	extensions.erase("uid")
+	return extensions
+
+## Scripts and shaders, which keep their uid in a .uid file beside them, whose
+## .uid file now holds an id the editor doesn't have for them: written by
+## hand or by a tool after the editor read the file, which the editor's scan
+## never notices (it goes by the script's own time). Each is re-read with
+## update_file(), which registers the id, unless another file has that id
+## (a script copied with its .uid file): taking it would break that file's
+## references, so those are reported instead. Returns {"updated": paths,
+## "conflicts": [{script, uid_of}], "note"}.
+func _register_changed_uids() -> Dictionary:
+	var filesystem := EditorInterface.get_resource_filesystem()
+	var paths := []
+	_files_with_uid_files(filesystem.get_filesystem(), paths)
+	var updated := []
+	var conflicts := []
+	for path: String in paths:
+		var uid_file := path + ".uid"
+		var time := FileAccess.get_modified_time(uid_file)
+		if int(_uid_times.get(path, -1)) == time:
+			continue
+		var id := ResourceUID.text_to_id(FileAccess.get_file_as_string(uid_file).strip_edges())
+		if id == ResourceUID.INVALID_ID:
+			continue
+		var owner := ResourceUID.get_id_path(id) if ResourceUID.has_id(id) else ""
+		if owner != path:
+			if not owner.is_empty() and FileAccess.file_exists(owner):
+				# Reported on every sync until fixed: no time noted.
+				conflicts.append({"script": path, "uid_of": owner})
+				continue
+			filesystem.update_file(path)
+			updated.append(path)
+		if int(Time.get_unix_time_from_system()) > time + 1:
+			_uid_times[path] = time
+	var reply := {"updated": updated, "conflicts": conflicts}
+	if not conflicts.is_empty():
+		reply.note = "uid_conflicts: these .uid files hold the uid of another file (copied along with it?), which keeps it. Give each its own: write ResourceUID.id_to_text(ResourceUID.create_id()) into its .uid file, then sync."
+	return reply
+
+## The scripts and shaders in folder (and below) that have a .uid file.
+func _files_with_uid_files(folder: EditorFileSystemDirectory, into: Array) -> void:
+	for i in folder.get_file_count():
+		var path := folder.get_file_path(i)
+		if path.get_extension() in ["gd", "gdshader", "gdshaderinc", "cs"] and FileAccess.file_exists(path + ".uid"):
+			into.append(path)
+	for i in folder.get_subdir_count():
+		_files_with_uid_files(folder.get_subdir(i), into)
+
+## Runs the editor's sources scan (see _sync) and waits for it to finish.
+func _scan_sources() -> void:
 	var filesystem := EditorInterface.get_resource_filesystem()
 	# A scan already running would only queue this one until much later.
 	while filesystem.is_scanning():
@@ -642,8 +1051,172 @@ func _sync() -> Dictionary:
 		filesystem.sources_changed.disconnect(on_finished)
 	while filesystem.is_scanning() or filesystem.is_importing():
 		await get_tree().process_frame
-	scenes.synced = true
-	return scenes
+
+## The periodic check's reload: scans first, like _sync, so the scripts the
+## changed scenes use compile against the current class list. Scripts and
+## scenes it can't reload yet are reported in the Output panel.
+func _scan_then_reload_scenes() -> void:
+	_scene_reload_pending = true
+	await _scan_sources()
+	var outcome := await _reload_changed_files()
+	_scene_reload_pending = false
+	for outdated: Dictionary in outcome.get("outdated_scripts", []):
+		push_warning("Godot Bridge: %s changed on disk but doesn't compile, so the editor keeps using its last version of it. %s" % [outdated.script, outdated.errors[0]])
+	for blocked: Dictionary in outcome.get("blocked_scenes", []):
+		push_warning("Godot Bridge: not reloading %s yet: %s %s compile (reloading a scene with a broken script can crash the editor). It reloads once they're fixed." % [
+			blocked.scene, ", ".join(blocked.scripts), "doesn't" if blocked.scripts.size() == 1 else "don't"])
+
+## Reloads the scripts the editor has loaded, then the open scenes, that
+## changed on disk (see _reload_changed_scripts() and _reload_changed_scenes()),
+## in one reply.
+func _reload_changed_files() -> Dictionary:
+	var scripts := await _reload_changed_scripts()
+	var scenes := await _reload_changed_scenes()
+	var notes := PackedStringArray()
+	for part: Dictionary in [scripts, scenes]:
+		if part.has("note"):
+			notes.append(part.note)
+	var outcome := scripts.merged(scenes, true)
+	outcome.erase("note")
+	if not notes.is_empty():
+		outcome.note = " ".join(notes)
+	return outcome
+
+## Brings the scripts the editor has loaded up to date with their files. The
+## editor's scan reloads a loaded script whose file time changed, but file
+## times count whole seconds: a script written again within the second the
+## scan last saw it keeps the same time, and the editor keeps its old version
+## until the file changes again. Scenes and editor_run code then went on using
+## it (a property added on disk "didn't exist"). So every loaded script is
+## compared with its file, by content until its time is safely in the past
+## (see _note_script_time()). A changed one is checked with the language server
+## (see _lsp_check()) and reloaded in place, which keeps the state of the
+## objects using it, only if it compiles: a script that fails to reload loses
+## its methods on every object using it. Those keep their last version, are
+## listed as outdated_scripts, and are tried again on the next sync. Scripts
+## open in the script editor are left to it: it compares them with the disk
+## itself (see _sync()) and asks when they also have unsaved edits.
+func _reload_changed_scripts() -> Dictionary:
+	var open := {}
+	var script_editor := EditorInterface.get_script_editor()
+	if script_editor != null:
+		for script: Script in script_editor.get_open_scripts():
+			open[script.resource_path] = true
+	var loaded := []
+	_loaded_scripts(EditorInterface.get_resource_filesystem().get_filesystem(), loaded)
+	# Path -> {"script": the loaded copy, "text": the file, "time": its time}.
+	var changed := {}
+	for path: String in loaded:
+		var time := FileAccess.get_modified_time(path)
+		if int(_script_times.get(path, -1)) == time or open.has(path):
+			continue
+		var script := ResourceLoader.load(path) as GDScript
+		if script == null:
+			continue
+		var text := FileAccess.get_file_as_string(path)
+		if script.source_code == text:
+			_note_script_time(path, time)
+			continue
+		changed[path] = {"script": script, "text": text, "time": time}
+	if changed.is_empty():
+		return {}
+	var texts := {}
+	for path: String in changed:
+		texts[path] = changed[path].text
+	# Without the language server every script is tried, and one that fails
+	# to reload is put back as it was before anything runs (see below).
+	var checked := await _lsp_check(texts)
+	var errors: Dictionary = checked.get("errors", {})
+	var outdated := []
+	var pending := []
+	for path: String in _dependencies_first(changed.keys(), texts):
+		if errors.has(path):
+			outdated.append({"script": path, "errors": Array(errors[path]).slice(0, 3)})
+		else:
+			pending.append(path)
+	# A script compiles against the loaded copies of the scripts it uses, so
+	# one that failed may reload once another has: retry until none does. A
+	# failed reload is undone at once by reloading the old source, which
+	# brings back the methods and keeps the objects' state.
+	var reloaded := []
+	var progress := true
+	while progress and not pending.is_empty():
+		progress = false
+		for path: String in pending.duplicate():
+			var entry: Dictionary = changed[path]
+			var script: GDScript = entry.script
+			var old_source := script.source_code
+			script.source_code = entry.text
+			if script.reload(true) == OK:
+				_note_script_time(path, entry.time)
+				reloaded.append(path)
+				pending.erase(path)
+				progress = true
+			else:
+				script.source_code = old_source
+				script.reload(true)
+	for path: String in pending:
+		outdated.append({"script": path, "errors": ["It failed to compile when reloaded; editor_log has the errors."]})
+	var outcome := {}
+	if not reloaded.is_empty():
+		outcome.reloaded_scripts = reloaded
+	if not outdated.is_empty():
+		outcome.outdated_scripts = outdated
+		outcome.note = "outdated_scripts changed on disk but don't compile, so the editor keeps using its last version of them (reloading a script that doesn't compile breaks every object using it). Fix them and sync again."
+	return outcome
+
+## Records that the loaded script at path matches its file, modified at time,
+## so it's compared again only once that time changes. Not while the file's
+## second is still going on: a write later in that same second keeps the time.
+func _note_script_time(path: String, time: int) -> void:
+	if int(Time.get_unix_time_from_system()) > time + 1:
+		_script_times[path] = time
+	else:
+		_script_times.erase(path)
+
+## The .gd files the editor has loaded, apart from the bridge's own, which
+## plugin.gd loads detached and reload_bridge replaces.
+func _loaded_scripts(folder: EditorFileSystemDirectory, into: Array) -> void:
+	if folder.get_path().begins_with("res://addons/godot_bridge/"):
+		return
+	for i in folder.get_file_count():
+		var path := folder.get_file_path(i)
+		if path.get_extension() == "gd" and ResourceLoader.has_cached(path):
+			into.append(path)
+	for i in folder.get_subdir_count():
+		_loaded_scripts(folder.get_subdir(i), into)
+
+## paths ordered so each script comes after the others among them that it
+## uses, by class_name or by file name in a quoted path (a preload), as far
+## as the text tells. Godot lists no dependencies for scripts.
+func _dependencies_first(paths: Array, texts: Dictionary) -> Array:
+	var class_names := {}
+	for entry: Dictionary in ProjectSettings.get_global_class_list():
+		class_names[String(entry.path)] = String(entry.class)
+	var uses := {}
+	for path: String in paths:
+		var text: String = texts[path]
+		var used := []
+		for other: String in paths:
+			if other == path:
+				continue
+			var name: String = class_names.get(other, "")
+			if text.contains(other.get_file() + "\"") or text.contains(other.get_file() + "'") \
+					or (not name.is_empty() and RegEx.create_from_string("\\b%s\\b" % name).search(text) != null):
+				used.append(other)
+		uses[path] = used
+	var ordered := []
+	for path: String in paths:
+		_add_after_dependencies(path, uses, ordered, {})
+	return ordered
+
+func _add_after_dependencies(path: String, uses: Dictionary, ordered: Array, visiting: Dictionary) -> void:
+	if path in ordered or visiting.has(path):
+		return
+	visiting[path] = true
+	for used: String in uses[path]:
+		_add_after_dependencies(used, uses, ordered, visiting)
+	ordered.append(path)
 
 # --- Tests -------------------------------------------------------------------
 
@@ -923,12 +1496,80 @@ func _scene_dependency_times(path: String, times := {}) -> Dictionary:
 ## that instance a scene changed on disk are reloaded too: the editor keeps
 ## their old instances, and saving would write those back. A scene with
 ## unsaved edits in the editor is left alone, since both copies changed.
+##
+## A scene is not reloaded while a script it uses (changed since it was
+## loaded) fails to compile: that crashed the 4.7 editor. It's listed in
+## blocked_scenes and tried again once the scene or one of those scripts
+## changes. Whether they compile comes from the language server (see
+## _lsp_check()); without it, scenes are reloaded unchecked.
 func _reload_changed_scenes() -> Dictionary:
 	note_open_scenes()
 	var reloaded := []
 	var conflicts := []
 	var stale := []
+	var blocked := []
 	var unsaved := EditorInterface.get_unsaved_scenes()
+	# The scenes to reload, and the changed scripts each uses.
+	var candidates := []
+	var scripts_used := {}
+	for entry: Dictionary in _changed_open_scenes():
+		var path: String = entry.path
+		if unsaved.has(path):
+			if entry.changed:
+				conflicts.append(path)
+			else:
+				stale.append({"scene": path, "changed_instances": entry.changed_instances})
+			continue
+		candidates.append(entry)
+		scripts_used[path] = Array(_changed_scripts(path, int(_scene_times.get(path, 0))))
+	var all_used := {}
+	for used: Array in scripts_used.values():
+		for script_path: String in used:
+			all_used[script_path] = true
+	var checked := await _lsp_check(_file_texts(all_used.keys()))
+	var errors: Dictionary = checked.get("errors", {})
+	for entry: Dictionary in candidates:
+		var path: String = entry.path
+		# Still open, and still not edited in the editor, after the check?
+		if not EditorInterface.get_open_scenes().has(path) or EditorInterface.get_unsaved_scenes().has(path):
+			continue
+		var broken: Array = scripts_used[path].filter(func(script_path: String) -> bool: return errors.has(script_path))
+		if not broken.is_empty():
+			var times := {}
+			for script_path: String in broken:
+				times[script_path] = FileAccess.get_modified_time(script_path)
+			_blocked_scenes[path] = {"scene": entry.on_disk, "scripts": times}
+			blocked.append({"scene": path, "scripts": broken})
+			continue
+		_blocked_scenes.erase(path)
+		EditorInterface.reload_scene_from_path(path)
+		_scene_times[path] = entry.on_disk
+		_dependency_times[path] = _scene_dependency_times(path)
+		reloaded.append(path)
+	var outcome := {}
+	if not reloaded.is_empty():
+		outcome.reloaded_scenes = reloaded
+	var notes := PackedStringArray()
+	if not blocked.is_empty():
+		outcome.blocked_scenes = blocked
+		notes.append("blocked_scenes changed on disk but were not reloaded, because scripts they use don't compile (reloading a scene with a broken script can crash the editor); fix the scripts and sync again.")
+	if checked.has("error") and not all_used.is_empty():
+		notes.append("Scenes were reloaded without checking that the scripts they use compile, as %s." % checked.error)
+	if not conflicts.is_empty():
+		outcome.unsaved_conflicts = conflicts
+		notes.append("unsaved_conflicts changed on disk but also have unsaved edits in the editor, so they were not reloaded; the editor will ask which copy to keep.")
+	if not stale.is_empty():
+		outcome.stale_unsaved_scenes = stale
+		notes.append("stale_unsaved_scenes instance scenes that changed on disk, but have unsaved edits in the editor, so they were not reloaded and still hold the old instances: saving them would write those back. Reload them (EditorInterface.reload_scene_from_path) to drop the unsaved edits, or redo the edits on disk.")
+	if not notes.is_empty():
+		outcome.note = " ".join(notes)
+	return outcome
+
+## Open scenes whose file, or a scene they instance, changed on disk since the
+## editor loaded them: [{path, on_disk, changed, changed_instances}]. Scenes
+## blocked by broken scripts are left out until something they wait on changes.
+func _changed_open_scenes() -> Array:
+	var found := []
 	for path in EditorInterface.get_open_scenes():
 		var on_disk := FileAccess.get_modified_time(path)
 		var changed := on_disk > int(_scene_times.get(path, on_disk))
@@ -939,29 +1580,42 @@ func _reload_changed_scenes() -> Dictionary:
 				changed_instances.append(dependency)
 		if not changed and changed_instances.is_empty():
 			continue
-		if unsaved.has(path):
-			if changed:
-				conflicts.append(path)
-			else:
-				stale.append({"scene": path, "changed_instances": changed_instances})
+		if _blocked_scenes.has(path) and not _block_lifted(path, on_disk):
 			continue
-		EditorInterface.reload_scene_from_path(path)
-		_scene_times[path] = on_disk
-		_dependency_times[path] = _scene_dependency_times(path)
-		reloaded.append(path)
-	var outcome := {}
-	if not reloaded.is_empty():
-		outcome.reloaded_scenes = reloaded
-	var notes := PackedStringArray()
-	if not conflicts.is_empty():
-		outcome.unsaved_conflicts = conflicts
-		notes.append("unsaved_conflicts changed on disk but also have unsaved edits in the editor, so they were not reloaded; the editor will ask which copy to keep.")
-	if not stale.is_empty():
-		outcome.stale_unsaved_scenes = stale
-		notes.append("stale_unsaved_scenes instance scenes that changed on disk, but have unsaved edits in the editor, so they were not reloaded and still hold the old instances: saving them would write those back. Reload them (EditorInterface.reload_scene_from_path) to drop the unsaved edits, or redo the edits on disk.")
-	if not notes.is_empty():
-		outcome.note = " ".join(notes)
-	return outcome
+		found.append({"path": path, "on_disk": on_disk, "changed": changed, "changed_instances": changed_instances})
+	return found
+
+## A blocked scene's file, or one of the scripts it was waiting on, changed.
+func _block_lifted(path: String, on_disk: int) -> bool:
+	var block: Dictionary = _blocked_scenes[path]
+	if on_disk != int(block.scene):
+		return true
+	for script_path: String in block.scripts:
+		if FileAccess.get_modified_time(script_path) != int(block.scripts[script_path]):
+			return true
+	return false
+
+## The .gd files path depends on, directly or through the scenes and
+## resources it loads, that the editor hasn't loaded yet (newly used) or that
+## were modified after since.
+func _changed_scripts(path: String, since: int, seen := {}) -> PackedStringArray:
+	var found := PackedStringArray()
+	seen[path] = true
+	for dependency in ResourceLoader.get_dependencies(path):
+		var dependency_path := dependency.get_slice("::", dependency.get_slice_count("::") - 1)
+		if dependency_path.begins_with("uid://"):
+			var id := ResourceUID.text_to_id(dependency_path)
+			dependency_path = ResourceUID.get_id_path(id) if ResourceUID.has_id(id) else ""
+		if dependency_path.is_empty() or seen.has(dependency_path):
+			continue
+		var extension := dependency_path.get_extension()
+		if extension == "gd":
+			seen[dependency_path] = true
+			if not ResourceLoader.has_cached(dependency_path) or FileAccess.get_modified_time(dependency_path) > since:
+				found.append(dependency_path)
+		elif extension in ["tscn", "scn", "tres", "res"]:
+			found.append_array(_changed_scripts(dependency_path, since, seen))
+	return found
 
 ## Reads one imported asset's import settings, or changes them on every file
 ## in paths (params: name -> value; subresources: "category/name" -> {setting
@@ -1011,7 +1665,7 @@ func _import_settings(paths: PackedStringArray, params, subresources = {}) -> Di
 		else:
 			changes[path] = settings
 			changed_keys[path] = changed
-	var reply := {"reimported": {}, "unchanged": unchanged}
+	var reply := {"reimported": [], "unchanged": unchanged}
 	if changes.is_empty():
 		return reply
 	for path in changes:
@@ -1025,19 +1679,35 @@ func _import_settings(paths: PackedStringArray, params, subresources = {}) -> Di
 	# A failed import is only marked in the .import file (valid=false), which
 	# the editor rewrote; the importer's reasons are in the log.
 	var failed := PackedStringArray()
+	var reimported := {}
 	for path in changes:
 		var written := ConfigFile.new()
 		written.load(path + ".import")
 		if not written.get_value("remap", "valid", true):
 			failed.append(path)
 		else:
-			reply.reimported[path] = changed_keys[path]
+			reimported[path] = changed_keys[path]
+	reply.reimported = _group_by_settings(reimported)
 	if not failed.is_empty():
 		var note := "Reimporting %s failed; the new settings are saved, but %s not imported." % [", ".join(failed), "it was" if failed.size() == 1 else "they were"]
-		if not reply.reimported.is_empty():
-			note += " The other %d changed files were reimported." % reply.reimported.size()
+		if not reimported.is_empty():
+			note += " The other %d changed files were reimported." % reimported.size()
 		return {"error": note, "logs": capture.take()}
 	return reply
+
+## Reimported files (path -> the settings that changed there) grouped by the
+## settings that changed: [{"settings", "files"}]. A change to a whole folder
+## changes the same settings almost everywhere, so each list is said once.
+func _group_by_settings(changed: Dictionary) -> Array:
+	var groups := {}
+	for path: String in changed:
+		var settings := Array(changed[path])
+		settings.sort()
+		var key := ",".join(settings)
+		if not groups.has(key):
+			groups[key] = {"settings": settings, "files": []}
+		groups[key].files.append(path)
+	return groups.values()
 
 ## The files paths name, "*" matching any imported files (across folders too):
 ## {"paths", "settings": their ConfigFiles} or {"error"}.
@@ -1045,7 +1715,7 @@ func _import_settings_files(paths: PackedStringArray) -> Dictionary:
 	var found := PackedStringArray()
 	var imported := PackedStringArray()
 	for given in paths:
-		var path := given if given.begins_with("res://") else "res://" + given.trim_prefix("/")
+		var path := _res_path(given)
 		if not path.contains("*"):
 			if not FileAccess.file_exists(path + ".import"):
 				return {"error": "%s has no .import file; only imported assets have import settings." % path}
@@ -1239,8 +1909,10 @@ func _game_play(scene: String, restart: bool, background: bool, user_data := "co
 		if not restart:
 			return {"error": "%s is already playing. Stop it with game_stop, or pass restart." % _playing_scene()}
 		await _game_stop()
-	if not scene.is_empty() and scene != "current" and not scene.begins_with("res://"):
-		scene = "res://" + scene.trim_prefix("/")
+	if not scene.is_empty() and scene != "current":
+		scene = _res_path(scene)
+		if not scene.begins_with("res://") and not scene.begins_with("uid://"):
+			return {"error": "%s is outside the project; game_play plays the project's own scenes." % scene}
 	if not scene.is_empty() and scene != "current" and not ResourceLoader.exists(scene):
 		return {"error": "No scene at %s." % scene}
 	# Like editor_run: the game then runs the latest scripts, with new
@@ -1715,6 +2387,35 @@ func _await_game_reply(id: int, timeout_ms: int) -> Dictionary:
 	return reply if reply is Dictionary else {"error": "The game sent an unreadable reply."}
 
 ## A new screenshot file path; the oldest screenshots beyond SCREENSHOTS_KEPT are deleted.
+## game_audio: starts or stops a recording of the running game's sound, or
+## records for args.seconds while args.code runs (see bridge_game.gd).
+func _game_audio(args: Dictionary) -> Dictionary:
+	var action := String(args.get("action", "record"))
+	match action:
+		"start":
+			return await _game_request("audio_start", {"path": _audio_path()})
+		"stop":
+			return _limit_reply(await _game_request("audio_stop", {}))
+		"record":
+			var seconds := clampf(float(args.get("seconds", 3.0)), 0.1, AUDIO_SECONDS_MAX)
+			var payload := {"path": _audio_path(), "seconds": seconds, "code": String(args.get("code", ""))}
+			# The code may take its own time before the recording's seconds run out.
+			return _limit_reply(await _game_request("audio_record", payload, int((seconds + 60.0) * 1000.0)))
+	return {"error": "action is start, stop or record (the default, with seconds)."}
+
+## The longest recording game_audio makes, and how many WAV files are kept.
+const AUDIO_SECONDS_MAX := 120.0
+const RECORDINGS_KEPT := 10
+
+func _audio_path() -> String:
+	var folder := ProjectSettings.globalize_path(CONNECTION_DIR.path_join("audio"))
+	DirAccess.make_dir_recursive_absolute(folder)
+	var files := Array(DirAccess.get_files_at(folder)).filter(func(file: String) -> bool: return file.ends_with(".wav"))
+	files.sort()
+	while files.size() >= RECORDINGS_KEPT:
+		DirAccess.remove_absolute(folder.path_join(files.pop_front()))
+	return folder.path_join("recording-%d.wav" % int(Time.get_unix_time_from_system() * 1000))
+
 func _screenshot_path() -> String:
 	var folder := ProjectSettings.globalize_path(CONNECTION_DIR.path_join("screenshots"))
 	DirAccess.make_dir_recursive_absolute(folder)
@@ -1726,10 +2427,10 @@ func _screenshot_path() -> String:
 
 # --- Diagnostics, editor log and scene screenshots ----------------------------
 
-## Compiles scripts fresh from disk (and with scenes, loads scenes) and
-## reports every error with its file and line, and with warnings the scripts'
-## GDScript warnings (see _script_warnings()). Without paths it checks the
-## whole project except res://addons/.
+## Checks scripts as they are on disk with the editor's language server (see
+## _lsp_check()), and with scenes, loads scenes, and reports every error with
+## its file and line, and with warnings the scripts' GDScript warnings.
+## Without paths it checks the whole project except res://addons/.
 func _diagnostics(paths: Array, scenes: bool, warnings := true) -> Dictionary:
 	await _sync()
 	var scripts := PackedStringArray()
@@ -1747,9 +2448,32 @@ func _diagnostics(paths: Array, scenes: bool, warnings := true) -> Dictionary:
 	if not scenes:
 		scene_files.clear()
 	var problems := []
+	var notes := PackedStringArray()
+	var existing := Array(scripts).filter(func(path: String) -> bool: return FileAccess.file_exists(path))
+	# The language server knows the project's files only; a script elsewhere
+	# (a scratch folder) is compiled directly, which is safe as nothing uses it.
+	var outside := existing.filter(func(path: String) -> bool: return not path.begins_with("res://"))
+	var checked := await _lsp_check(_file_texts(existing.filter(func(path: String) -> bool: return path.begins_with("res://"))))
+	var lsp_error: String = checked.get("error", "")
+	if not lsp_error.is_empty():
+		checked = _compile_unloaded(existing)
+		notes.append("Scripts were compiled by the engine instead, as %s.%s" % [lsp_error,
+			" %d scripts the editor has loaded were not checked: compiling them would replace the editor's copies." % checked.unchecked.size() if not checked.unchecked.is_empty() else ""])
+	elif checked.has("unanswered"):
+		notes.append("The language server stopped answering, so %d scripts were not checked: %s." % [checked.unanswered.size(), ", ".join(checked.unanswered)])
+	if lsp_error.is_empty() and not outside.is_empty():
+		checked.errors.merge(_compile_unloaded(outside).errors)
+		notes.append("%s outside the project %s compiled directly, so %s warnings aren't listed." % ["1 script" if outside.size() == 1 else "%d scripts" % outside.size(), "was" if outside.size() == 1 else "were", "its" if outside.size() == 1 else "their"])
+	for path in scripts:
+		if not FileAccess.file_exists(path):
+			problems.append({"path": path, "messages": ["File not found."]})
+		elif checked.errors.has(path):
+			problems.append({"path": path, "messages": checked.errors[path]})
+	# A scene's scripts and other dependencies load from the cache (only the
+	# scene itself is loaded fresh), so this leaves loaded scripts alone.
 	var capture = log_capture_script.new()
 	OS.add_logger(capture)
-	for path in scripts + scene_files:
+	for path in scene_files:
 		if not FileAccess.file_exists(path):
 			problems.append({"path": path, "messages": ["File not found."]})
 			continue
@@ -1760,33 +2484,69 @@ func _diagnostics(paths: Array, scenes: bool, warnings := true) -> Dictionary:
 	OS.remove_logger(capture)
 	var reply := {"ok": problems.is_empty(), "scripts_checked": scripts.size(), "scenes_checked": scene_files.size(), "problems": problems}
 	if warnings:
-		var found := await _script_warnings(Array(scripts).filter(func(path: String) -> bool: return FileAccess.file_exists(path)))
-		if found.has("error"):
-			reply.warnings_note = found.error
+		if not lsp_error.is_empty():
+			reply.warnings_note = "Warnings were not checked: %s." % lsp_error
 		else:
-			reply.warning_count = found.warnings.reduce(func(total: int, entry: Dictionary) -> int: return total + entry.messages.size(), 0)
-			reply.warnings = found.warnings
+			var found := []
+			for path in existing:
+				if checked.warnings.has(path):
+					found.append({"path": path, "messages": checked.warnings[path]})
+			reply.warning_count = found.reduce(func(total: int, entry: Dictionary) -> int: return total + entry.messages.size(), 0)
+			reply.warnings = found
+	if not notes.is_empty():
+		reply.note = " ".join(notes)
 	return reply
 
-# --- GDScript warnings, from the editor's language server --------------------
+## Without the language server: compiles the scripts at paths the editor has
+## not loaded, which is safe since no copy of theirs is in use, and lists the
+## others as unchecked. Returns {"errors", "warnings" (empty), "unchecked"}.
+func _compile_unloaded(paths: Array) -> Dictionary:
+	var result := {"errors": {}, "warnings": {}, "unchecked": []}
+	var capture = log_capture_script.new()
+	OS.add_logger(capture)
+	for path: String in paths:
+		if ResourceLoader.has_cached(path):
+			result.unchecked.append(path)
+			continue
+		var loaded := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE)
+		var messages: PackedStringArray = capture.take()
+		if loaded == null or not messages.is_empty():
+			result.errors[path] = messages if not messages.is_empty() else PackedStringArray(["Failed to load."])
+	OS.remove_logger(capture)
+	return result
 
-## How long _script_warnings() waits to connect, and for all its answers.
+# --- Checking scripts with the editor's language server ----------------------
+
+## How long _lsp_check() waits to connect, and for all its answers.
 const LSP_CONNECT_TIMEOUT_MS := 3000
 const LSP_ANSWER_TIMEOUT_MS := 20000
 
-## {"warnings": [{path, messages}]} for the scripts at paths that have any, as
-## the script editor shows them, or {"error"}. Godot reports GDScript warnings
-## only to the script editor and the debugger, never to loggers, so they come
-## from the editor's GDScript language server, which analyzes each script sent
-## to it with the project's warning settings.
-func _script_warnings(paths: Array) -> Dictionary:
-	if paths.is_empty():
-		return {"warnings": []}
+## Checks scripts with the editor's GDScript language server. texts is path ->
+## the source to check, usually the file on disk. Returns {"errors",
+## "warnings"}, each path -> PackedStringArray of "ERROR: <message>
+## (<path>:<line>)" (or "WARNING: ...") for the scripts that have any, plus
+## "unanswered" (paths) if the server stopped answering partway; or {"error"}
+## when no language server of this project answered.
+##
+## It's the only safe way to tell whether a script compiles. Compiling it
+## through the engine (ResourceLoader.load() with CACHE_MODE_IGNORE, or
+## reload()) replaces the editor's loaded copy in place, and a copy that fails
+## to compile loses its methods on every object using it. A detached GDScript
+## can't stand in for it either: its class_name is registered to the real
+## file, and without it, code that uses its own class fails. The language
+## server analyzes the text under the script's own path and class and leaves
+## loaded scripts alone. Godot reports GDScript warnings only to the script
+## editor, the debugger and the language server, never to loggers, so they
+## come from here too.
+func _lsp_check(texts: Dictionary) -> Dictionary:
+	var found := {"errors": {}, "warnings": {}}
+	if texts.is_empty():
+		return found
 	var settings := EditorInterface.get_editor_settings()
 	var host := String(settings.get_setting("network/language_server/remote_host"))
 	var port := int(settings.get_setting("network/language_server/remote_port"))
 	var peer := StreamPeerTCP.new()
-	var unavailable := "Warnings were not checked: the editor's GDScript language server (%s:%d, Editor Settings > Network > Language Server) did not answer." % [host, port]
+	var unavailable := "the editor's GDScript language server (%s:%d, Editor Settings > Network > Language Server) did not answer" % [host, port]
 	if peer.connect_to_host(host, port) != OK:
 		return {"error": unavailable}
 	var started := Time.get_ticks_msec()
@@ -1796,14 +2556,13 @@ func _script_warnings(paths: Array) -> Dictionary:
 	if peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
 		return {"error": unavailable}
 	var buffer := [PackedByteArray()]
-	var root_uri := _file_uri(ProjectSettings.globalize_path("res://"))
-	_lsp_send(peer, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": OS.get_process_id(), "rootUri": root_uri, "capabilities": {}}})
+	var project := ProjectSettings.globalize_path("res://")
+	_lsp_send(peer, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": OS.get_process_id(), "rootUri": _file_uri(project), "capabilities": {}}})
 	var initialized := false
 	var by_uri := {}
-	for path: String in paths:
+	for path: String in texts:
 		by_uri[_file_uri(ProjectSettings.globalize_path(path)).uri_decode()] = path
 	var answered := {}
-	var found := {}
 	started = Time.get_ticks_msec()
 	while answered.size() < by_uri.size() and Time.get_ticks_msec() - started < LSP_ANSWER_TIMEOUT_MS:
 		peer.poll()
@@ -1813,12 +2572,19 @@ func _script_warnings(paths: Array) -> Dictionary:
 		if message == null:
 			await get_tree().process_frame
 			continue
-		if not initialized and message.get("id") == 1:
+		if message.get("method") == "gdscript_client/changeWorkspace":
+			# The server names its own project. With two editors open, the
+			# second can't listen on the same port, so this may be the other's.
+			var theirs := String(message.get("params", {}).get("path", ""))
+			if not theirs.is_empty() and not _same_folder(theirs, project):
+				peer.disconnect_from_host()
+				return {"error": "the GDScript language server on %s:%d belongs to another Godot editor, open on %s (each editor needs its own port, under Editor Settings > Network > Language Server)" % [host, port, theirs]}
+		elif not initialized and message.get("id") == 1:
 			initialized = true
 			_lsp_send(peer, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
-			for path: String in paths:
+			for path: String in texts:
 				var uri := _file_uri(ProjectSettings.globalize_path(path))
-				_lsp_send(peer, {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "gdscript", "version": 1, "text": FileAccess.get_file_as_string(path)}}})
+				_lsp_send(peer, {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "gdscript", "version": 1, "text": texts[path]}}})
 				_lsp_send(peer, {"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": uri}}})
 		elif message.get("method") == "textDocument/publishDiagnostics":
 			var path: String = by_uri.get(String(message.params.uri).uri_decode(), "")
@@ -1827,19 +2593,32 @@ func _script_warnings(paths: Array) -> Dictionary:
 				continue
 			answered[path] = true
 			for diagnostic: Dictionary in message.params.diagnostics:
-				if int(diagnostic.get("severity", 0)) == 2:
-					found[path] = found.get(path, PackedStringArray()) + PackedStringArray(["WARNING: %s (%s:%d)" % [diagnostic.message, path, int(diagnostic.range.start.line) + 1]])
+				var severity := int(diagnostic.get("severity", 0))
+				if severity != 1 and severity != 2:
+					continue
+				var kind := "errors" if severity == 1 else "warnings"
+				var line := "%s: %s (%s:%d)" % ["ERROR" if severity == 1 else "WARNING", diagnostic.message, path, int(diagnostic.range.start.line) + 1]
+				found[kind][path] = found[kind].get(path, PackedStringArray()) + PackedStringArray([line])
 	peer.disconnect_from_host()
 	if not initialized:
 		return {"error": unavailable}
-	var warnings := []
-	for path: String in paths:
-		if found.has(path):
-			warnings.append({"path": path, "messages": found[path]})
-	var reply := {"warnings": warnings}
 	if answered.size() < by_uri.size():
-		reply.error = "Warnings were checked for only %d of %d scripts: the language server stopped answering." % [answered.size(), by_uri.size()]
-	return reply
+		found.unanswered = Array(texts.keys()).filter(func(path: String) -> bool: return not answered.has(path))
+	return found
+
+## The language server's project folder is written its own way (trailing
+## slash, drive letter case on Windows).
+func _same_folder(a: String, b: String) -> bool:
+	a = a.replace("\\", "/").trim_suffix("/").simplify_path()
+	b = b.replace("\\", "/").trim_suffix("/").simplify_path()
+	return a == b or (OS.get_name() == "Windows" and a.nocasecmp_to(b) == 0)
+
+## The scripts at paths, read from disk: path -> text.
+func _file_texts(paths: Array) -> Dictionary:
+	var texts := {}
+	for path: String in paths:
+		texts[path] = FileAccess.get_file_as_string(path)
+	return texts
 
 ## A file:// URI for an absolute path, as the language server writes them.
 func _file_uri(path: String) -> String:
@@ -2123,7 +2902,7 @@ func _prepare_posing(instance: Node, args: Dictionary) -> Dictionary:
 	var setup := String(args.get("setup", ""))
 	if not setup.strip_edges().is_empty():
 		var script := GDScript.new()
-		script.source_code = "extends RefCounted\n\nfunc setup(root: Node) -> void:\n" + "\n".join(Array(setup.split("\n")).map(func(line: String) -> String: return "\t" + line)) + "\n"
+		script.source_code = "extends RefCounted\n\nfunc setup(root: Node) -> void:\n" + code_runner_script.indented(setup) + "\n"
 		if script.reload() != OK:
 			return {"error": "The setup code failed to compile; see logs."}
 		await script.new().setup(instance)
@@ -2169,9 +2948,7 @@ func pose_scene(scene: Variant, animation: String, time: float, player: String) 
 	var instance: Node = scene if scene is Node else null
 	var viewport: SubViewport = null
 	if instance == null:
-		var path := String(scene)
-		if not path.begins_with("res://"):
-			path = "res://" + path.trim_prefix("/")
+		var path := _res_path(String(scene))
 		if not ResourceLoader.exists(path):
 			return {"error": "No scene at %s." % path}
 		# Read from disk, as the game would: the editor's cached copy can be stale.
@@ -2846,5 +3623,14 @@ func _layer_summary(layer: TileMapLayer, layer_path: String) -> Dictionary:
 		reply.tile_set = {"path": tile_set.resource_path, "sources": sources, "terrain_sets": terrains, "custom_data_layers": custom}
 	return reply
 
+## A path given to a tool, as the engine reads it: res://, uid:// and user://
+## paths as they are, an existing file or folder by its absolute path as its
+## res:// path when it's in the project (absolute when it isn't), and anything
+## else relative to the project, a leading / or not ("scenes/x.tscn").
 func _res_path(path: String) -> String:
-	return path if path.begins_with("res://") else "res://" + path.trim_prefix("/")
+	if path.contains("://"):
+		return path
+	var absolute := path.replace("\\", "/")
+	if absolute.is_absolute_path() and (FileAccess.file_exists(absolute) or DirAccess.dir_exists_absolute(absolute)):
+		return ProjectSettings.localize_path(absolute)
+	return "res://" + path.trim_prefix("/")

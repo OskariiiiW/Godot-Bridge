@@ -100,7 +100,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scripts": {"type": "array", "items": {"type": "string"}, "description": "Test scripts or folders of them (default: res://tests/ and res://test/)."},
+                "scripts": {"type": "array", "items": {"type": "string"}, "description": "Test scripts or folders of them, as res:// paths or absolute ones, also outside the project (default: res://tests/ and res://test/)."},
                 "args": {"type": "array", "items": {"type": "string"}, "description": "Extra command-line arguments passed to every run, after the script."},
                 "timeout": {"type": "number", "description": "Seconds each script may take before it is stopped (default 120)."},
                 "user_data": {"type": "string", "enum": ["copy", "empty", "real"], "description": "Each script's user:// folder: 'empty' (default) a fresh empty one, 'copy' a fresh throwaway copy of the real one, 'real' the player's own, which the tests may change."},
@@ -111,7 +111,7 @@ TOOLS = [
     },
     {
         "name": "sync_from_disk",
-        "description": "Make the editor pick up files changed outside it (scripts, scenes, resources, new class_names), as when its window regains focus. Run after editing project files on disk. This also rewrites the class cache (.godot/global_script_class_cache.cfg) that headless runs such as `godot --headless -s test.gd` read, so they see a new class_name only after a sync (run_tests syncs by itself). Open scenes changed on disk, or that instance a scene changed on disk, are reloaded in the editor; any that also have unsaved edits there are listed as unsaved_conflicts (or stale_unsaved_scenes, when only an instanced scene changed) instead.",
+        "description": "Make the editor pick up files changed outside it (scripts, scenes, resources, new class_names), as when its window regains focus. Run after editing project files on disk. New files the editor's own scan missed (added within the same second as its last look at their folder, which it never notices) are added and listed as added_files, and scripts whose .uid file was written after the editor read them get that uid registered (updated_uids). Autoloads added with ProjectSettings.set_setting (and saved) get their names registered for scripts, which otherwise fail with \"Identifier not found\" until the editor restarts (registered_autoloads). project.godot itself is never reloaded from disk by the editor: change project settings through ProjectSettings in editor_run, not by editing the file. This also rewrites the class cache (.godot/global_script_class_cache.cfg) that headless runs such as `godot --headless -s test.gd` read, so they see a new class_name only after a sync (run_tests syncs by itself). Loaded scripts that differ from their files are reloaded (reloaded_scripts), including edits the editor's own scan misses because they landed within the same second as the last one; a changed script that doesn't compile is not reloaded, and the editor keeps using its last version, listed with its errors as outdated_scripts. Open scenes changed on disk, or that instance a scene changed on disk, are reloaded in the editor; any that also have unsaved edits there are listed as unsaved_conflicts (or stale_unsaved_scenes, when only an instanced scene changed) instead, and any using a changed script that doesn't compile as blocked_scenes, since reloading those can crash the editor.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -121,8 +121,8 @@ TOOLS = [
             "Reading takes one path and lists every setting. Pass params (setting name -> value) to change them: every file "
             "given (path and/or paths, where * matches any imported files, also across folders, e.g. res://anims/*.fbx) is "
             "checked first, and nothing is saved unless every file has every setting; files whose settings changed are then "
-            "reimported together. The reply is short: reimported (file -> the settings that changed there) and unchanged "
-            "(files already set that way, not reimported). A reimport that fails is returned as an error with the importer's logs. "
+            "reimported together. The reply is short: reimported ([{settings, files}]: the files reimported, grouped by "
+            "which settings changed there) and unchanged (files already set that way, not reimported). A reimport that fails is returned as an error with the importer's logs. "
             "Scenes (glTF, FBX, Blend) also keep settings per animation "
             "and per node: reading lists them as subresources (without Godot's empty slice entries) and the names "
             "there are as available, and the subresources argument changes them, e.g. "
@@ -218,16 +218,22 @@ TOOLS = [
         "name": "game_input",
         "description": (
             "Send mouse and keyboard input to the running game, one event per frame. Events: "
-            "{type: 'move', x, y}, {type: 'click', x, y, button: 'left'|'right'|'middle', double}, "
+            "{type: 'move', x, y}, {type: 'move', dx, dy, steps} (move by dx, dy window pixels, spread over steps "
+            "frames, default 1; with the mouse captured, as for first-person look, this is the move to use: it sends "
+            "relative motion, which is all a captured mouse reports, and moves to x, y send no motion then), "
+            "{type: 'click', x, y, button: 'left'|'right'|'middle', double}, "
             "{type: 'drag', x, y, to_x, to_y, button, steps} (press, move in steps, default 8, release), "
             "{type: 'press'|'release', x, y, button} (hold a mouse button across other events; x, y optional for release), "
             "{type: 'press'|'release', key} and {type: 'press'|'release', action} (hold a key, such as 'Shift' or 'Left', or "
             "an input action until its release, also across game_input calls, so screenshots can be taken meanwhile; "
             "a held Shift, Ctrl or Alt applies to the other key events), "
             "{type: 'scroll', x, y, direction: 'up'|'down', amount}, {type: 'key', key: 'Enter'|'Escape'|'A'|'F1'..., "
-            "shift, ctrl, alt} (a tap), {type: 'text', text}, {type: 'action', action, hold}, {type: 'wait', seconds}. "
+            "shift, ctrl, alt} (a tap), {type: 'text', text}, {type: 'action', action, hold, strength}, {type: 'wait', seconds}. "
+            "Actions arrive as InputEventActions, so both Input.is_action_pressed() and _input() code checking "
+            "event.is_action_pressed() see them; press and action take strength (0-1, default 1) for analog actions. "
+            "Mouse motion carries relative and screen_relative. "
             "The reply's held lists what is still held. "
-            "Positions are pixels of the last game_screenshot; add space: 'viewport' for canvas coordinates "
+            "Positions are pixels of the last game_screenshot, also a zoomed region capture (the reply notes it then); add space: 'viewport' for canvas coordinates "
             "(such as a Control's global_position) or 'window' for window pixels. Mouse events move the real "
             "cursor too in background games (so get_global_mouse_position() and hover checks see them); pass "
             "real_cursor to choose, but in a game on screen it moves the user's mouse."
@@ -239,6 +245,30 @@ TOOLS = [
                 "real_cursor": {"type": "boolean", "description": "Warp the real cursor with mouse events (default: on for background games, off otherwise)."},
             },
             "required": ["events"],
+        },
+    },
+    {
+        "name": "game_audio",
+        "description": (
+            "Record the running game's sound (its master bus, as the player hears it) to a WAV file and measure it, "
+            "so audio can be checked without hearing it. By default records for `seconds` (default 3, at most 120), "
+            "running `code` in the game first (as game_run does; its reply comes back as code) so the sound it sets "
+            "off is in the recording. Or action 'start', then other calls (game_input, game_wait, game_run), then "
+            "action 'stop'. The reply: wav (the file, for the user to listen to), seconds, peak_db and rms_db, "
+            "clipped_samples if any reached full scale, envelope (the loudest level in whole dB at every "
+            "step_seconds, at most 200 points), silences ([from, to] seconds of stretches below -60 dB lasting at "
+            "least 0.1 s, so a gap at a music loop's seam shows) and sounds (a timeline of the game's audio players: "
+            "t seconds into the recording, started, stopped, looped or restarted, with the player's path, stream, "
+            "volume_db and bus), timed to within a frame. Background games are muted but still mix their sound, "
+            "so they record the same."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["record", "start", "stop"], "description": "'record' (default): record for seconds; 'start' and 'stop': record across other calls."},
+                "seconds": {"type": "number", "description": "How long to record with 'record' (default 3, at most 120)."},
+                "code": {"type": "string", "description": "GDScript to run in the game once recording has started, with 'record' (e.g. open the chest)."},
+            },
         },
     },
     {
@@ -290,7 +320,8 @@ TOOLS = [
     {
         "name": "diagnostics",
         "description": (
-            "Check scripts for errors after editing: syncs from disk, compiles each script fresh and returns "
+            "Check scripts for errors after editing: syncs from disk, checks each script as it is on disk with the "
+            "editor's GDScript language server (which leaves the editor's loaded scripts alone) and returns "
             "every error with its file and line. Without paths it checks the whole project except res://addons/. "
             "scenes: true also loads every scene to catch broken references and missing resources. GDScript "
             "warnings (unused variables, narrowing conversions and the like, as the script editor shows them under the "
@@ -299,7 +330,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Scripts (.gd) or scenes (.tscn) to check; default the whole project."},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Scripts (.gd) or scenes (.tscn) to check, as res:// paths or absolute ones (scripts also outside the project); default the whole project."},
                 "scenes": {"type": "boolean", "description": "Also load scenes (default false unless scene paths are given)."},
                 "warnings": {"type": "boolean", "description": "Also report GDScript warnings (default true)."},
             },
@@ -425,7 +456,7 @@ EDITOR_TOOLS = {"editor_status": "status", "editor_run": "run", "editor_result":
                 "sync_from_disk": "sync", "import_settings": "import_settings",
                 "game_play": "game_play", "game_stop": "game_stop", "game_run": "game_run",
                 "game_screenshot": "game_screenshot", "game_input": "game_input", "game_log": "game_log",
-                "game_wait": "game_wait", "game_suspend": "game_suspend",
+                "game_wait": "game_wait", "game_suspend": "game_suspend", "game_audio": "game_audio",
                 "diagnostics": "diagnostics", "editor_log": "editor_log", "scene_screenshot": "scene_screenshot",
                 "tile_info": "tile_info", "texture_view": "texture_view",
                 "animation_frames": "animation_frames", "reload_bridge": "reload", "run_tests": "run_tests"}
@@ -500,6 +531,8 @@ def _timeout_for(tool, args):
             return TIMEOUT + min(float(args.get("seconds", 30)), 600.0)
         if tool == "game_run":
             return TIMEOUT + float(args.get("timeout", 60))
+        if tool == "game_audio":
+            return TIMEOUT + min(float(args.get("seconds", 3)), 120.0) + 60.0
         if tool == "run_tests":
             # Every script may take its timeout; their number is not known here.
             return max(3600.0, TIMEOUT)
@@ -547,23 +580,36 @@ def _tools_hash(tools):
     return hashlib.sha256(json.dumps(tools, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _schemas(tools):
+    """Each tool's arguments, by name: what the client checks calls against."""
+    return {tool["name"]: json.dumps(tool.get("inputSchema"), sort_keys=True) for tool in tools}
+
+
 # The tool definitions the client got are the ones in this file as it was when
 # this process started. The client drops arguments it does not know of
 # without a word, so once the definitions in the file change (not just other
-# code, such as VERSION), the next reply says so, once per change.
+# code, such as VERSION), the next reply says so, once per change, and a call
+# to a tool whose arguments changed is refused rather than run without them.
 STARTED_SOURCE = _own_source_hash()
 STARTED_TOOLS = _tools_hash(TOOLS)
+STARTED_SCHEMAS = _schemas(TOOLS)
 STALE_NOTE = (
     "Note: the tool definitions in mcp/server.py have changed since this MCP server started, so the client "
     "still has the old ones and silently drops arguments added since. Reconnect the MCP server (/mcp in "
     "Claude Code) to load the new ones. (Shown once per change.)"
 )
-# Source hash -> hash of the tool definitions in that source (None: unreadable).
-_tools_by_source = {STARTED_SOURCE: STARTED_TOOLS}
+STALE_ARGUMENTS = (
+    "Not run: the arguments of %s in mcp/server.py have changed since this MCP server started, and the client "
+    "still checks calls against the old ones, dropping any argument added since without a word. Reconnect the "
+    "MCP server (/mcp in Claude Code) to load the new definitions, then call it again."
+)
+# Source hash -> (hash of the tool definitions in that source, their
+# arguments by tool name); None: unreadable.
+_tools_by_source = {STARTED_SOURCE: (STARTED_TOOLS, STARTED_SCHEMAS)}
 _reported_tools = None
 
 
-def _current_tools_hash():
+def _current_tools():
     source = _own_source_hash()
     if source is None:
         return None
@@ -573,7 +619,7 @@ def _current_tools_hash():
             spec = importlib.util.spec_from_file_location("godot_bridge_server_check", __file__)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
-            _tools_by_source[source] = _tools_hash(module.TOOLS)
+            _tools_by_source[source] = (_tools_hash(module.TOOLS), _schemas(module.TOOLS))
         except Exception:
             # A file midway through an edit may not load; it is checked again next time.
             return None
@@ -582,10 +628,13 @@ def _current_tools_hash():
 
 def call_tool(name, args):
     global _reported_tools
+    current = _current_tools()
+    if current is not None and name in STARTED_SCHEMAS and current[1].get(name, STARTED_SCHEMAS[name]) != STARTED_SCHEMAS[name]:
+        _reported_tools = current[0]
+        return _text_result(STALE_ARGUMENTS % name, error=True)
     result = _call_tool(name, args)
-    current = _current_tools_hash()
-    if current is not None and current != STARTED_TOOLS and current != _reported_tools:
-        _reported_tools = current
+    if current is not None and current[0] != STARTED_TOOLS and current[0] != _reported_tools:
+        _reported_tools = current[0]
         result["content"].append({"type": "text", "text": STALE_NOTE})
     return result
 

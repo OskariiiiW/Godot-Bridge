@@ -96,12 +96,9 @@ static func compile(code: String) -> Dictionary:
 	# Code defines its own run() only with a top-level `func run(`; the words
 	# anywhere else (a string, a comment) do not count.
 	if RegEx.create_from_string("(?m)^func run\\(").search(code) == null:
-		var lines := PackedStringArray()
-		for line in code.split("\n"):
-			lines.append("\t" + line)
 		# A plain Object, so a run can be cancelled by freeing it.
 		prefix = "extends Object\n\nfunc run(ctx):\n"
-		body = "\tpass\n" if code.strip_edges().is_empty() else "\n".join(lines) + "\n"
+		body = "\tpass\n" if code.strip_edges().is_empty() else indented(code) + "\n"
 	elif not code.strip_edges().begins_with("extends") and not "\nextends " in code:
 		prefix = "extends Object\n"
 	# Only tool scripts run inside the editor; in a game the annotation is harmless.
@@ -114,6 +111,48 @@ static func compile(code: String) -> Dictionary:
 	if error != OK:
 		return {"error": "Compile failed: %s" % error_string(error)}.merged(where)
 	return {"script": script}.merged(where)
+
+## code with a tab before every line, to become a function's body, except
+## the lines that continue a multi-line string (""" or '''), whose text a
+## tab would change.
+static func indented(code: String) -> String:
+	var lines := PackedStringArray()
+	# The quotes of the multi-line string the line starts inside, or "".
+	var open := ""
+	for line in code.split("\n"):
+		lines.append(line if not open.is_empty() else "\t" + line)
+		open = _string_open_after(line, open)
+	return "\n".join(lines)
+
+## Which multi-line string (its quotes) is still open at the end of line, when
+## open was at its start: strings, escapes and comments are skipped as the
+## GDScript tokenizer reads them.
+static func _string_open_after(line: String, open: String) -> String:
+	var i := 0
+	while i < line.length():
+		if not open.is_empty():
+			if line[i] == "\\":
+				i += 2
+			elif line.substr(i, 3) == open:
+				open = ""
+				i += 3
+			else:
+				i += 1
+			continue
+		var c := line[i]
+		if c == "#":
+			break
+		if c == "\"" or c == "'":
+			if line.substr(i, 3) == c.repeat(3):
+				open = c.repeat(3)
+				i += 3
+				continue
+			# A one-line string: skip to its closing quote.
+			i += 1
+			while i < line.length() and line[i] != c:
+				i += 2 if line[i] == "\\" else 1
+		i += 1
+	return open
 
 ## An annotation line ignoring the warnings treated as errors (by Godot's
 ## defaults, such as inference_on_variant, or the project's settings), or "":
