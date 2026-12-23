@@ -2556,8 +2556,9 @@ func _lsp_check(texts: Dictionary) -> Dictionary:
 	if peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
 		return {"error": unavailable}
 	var buffer := [PackedByteArray()]
+	var outgoing: Array[PackedByteArray] = []
 	var project := ProjectSettings.globalize_path("res://")
-	_lsp_send(peer, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": OS.get_process_id(), "rootUri": _file_uri(project), "capabilities": {}}})
+	_lsp_queue(outgoing, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": OS.get_process_id(), "rootUri": _file_uri(project), "capabilities": {}}})
 	var initialized := false
 	var by_uri := {}
 	for path: String in texts:
@@ -2567,6 +2568,8 @@ func _lsp_check(texts: Dictionary) -> Dictionary:
 	while answered.size() < by_uri.size() and Time.get_ticks_msec() - started < LSP_ANSWER_TIMEOUT_MS:
 		peer.poll()
 		if peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+			break
+		if not _lsp_flush(peer, outgoing):
 			break
 		var message: Variant = _lsp_receive(peer, buffer)
 		if message == null:
@@ -2581,11 +2584,11 @@ func _lsp_check(texts: Dictionary) -> Dictionary:
 				return {"error": "the GDScript language server on %s:%d belongs to another Godot editor, open on %s (each editor needs its own port, under Editor Settings > Network > Language Server)" % [host, port, theirs]}
 		elif not initialized and message.get("id") == 1:
 			initialized = true
-			_lsp_send(peer, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
+			_lsp_queue(outgoing, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
 			for path: String in texts:
 				var uri := _file_uri(ProjectSettings.globalize_path(path))
-				_lsp_send(peer, {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "gdscript", "version": 1, "text": texts[path]}}})
-				_lsp_send(peer, {"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": uri}}})
+				_lsp_queue(outgoing, {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "gdscript", "version": 1, "text": texts[path]}}})
+				_lsp_queue(outgoing, {"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": uri}}})
 		elif message.get("method") == "textDocument/publishDiagnostics":
 			var path: String = by_uri.get(String(message.params.uri).uri_decode(), "")
 			# didClose answers with an empty list of its own, after the real one.
@@ -2627,9 +2630,24 @@ func _file_uri(path: String) -> String:
 		parts.append(part.uri_encode())
 	return "file://" + ("" if path.begins_with("/") else "/") + "/".join(parts)
 
-func _lsp_send(peer: StreamPeerTCP, message: Dictionary) -> void:
+func _lsp_queue(outgoing: Array[PackedByteArray], message: Dictionary) -> void:
 	var body := JSON.stringify(message).to_utf8_buffer()
-	peer.put_data(("Content-Length: %d\r\n\r\n" % body.size()).to_ascii_buffer() + body)
+	outgoing.append(("Content-Length: %d\r\n\r\n" % body.size()).to_ascii_buffer() + body)
+
+## Sends as much of outgoing as the socket takes without waiting. The language
+## server reads on this same thread, so a blocking put_data() never returns
+## once the socket's buffers are full (about 1.2 MB on macOS, more on Linux).
+## Returns false when the connection failed.
+func _lsp_flush(peer: StreamPeerTCP, outgoing: Array[PackedByteArray]) -> bool:
+	while not outgoing.is_empty():
+		var sent: Array = peer.put_partial_data(outgoing[0])
+		if sent[0] != OK:
+			return false
+		if sent[1] < outgoing[0].size():
+			outgoing[0] = outgoing[0].slice(sent[1])
+			return true
+		outgoing.pop_front()
+	return true
 
 ## The next whole message from the language server, or null while none has
 ## fully arrived. buffer holds what was read past it.

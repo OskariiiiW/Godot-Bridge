@@ -804,7 +804,8 @@ func _key(key_name: String, event: Dictionary, pressed: bool) -> void:
 	key.shift_pressed = bool(event.get("shift", false)) or _held_keys.values().has(KEY_SHIFT)
 	key.ctrl_pressed = bool(event.get("ctrl", false)) or _held_keys.values().has(KEY_CTRL)
 	key.alt_pressed = bool(event.get("alt", false)) or _held_keys.values().has(KEY_ALT)
-	if pressed and key_name.length() == 1 and not key.ctrl_pressed and not key.alt_pressed:
+	key.meta_pressed = bool(event.get("meta", false)) or _held_keys.values().has(KEY_META)
+	if pressed and key_name.length() == 1 and not key.ctrl_pressed and not key.alt_pressed and not key.meta_pressed:
 		key.unicode = (key_name.to_upper() if key.shift_pressed else key_name.to_lower()).unicode_at(0)
 	Input.parse_input_event(key)
 
